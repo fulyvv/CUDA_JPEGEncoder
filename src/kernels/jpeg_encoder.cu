@@ -202,3 +202,82 @@ __global__ void compute_dc_diffs_kernel_c(int16_t* coeffs, int mcus_x, int mcus_
         }
     }
 }
+
+// ------------------------------------------------------------------
+// Parallel DC diff helpers
+// ------------------------------------------------------------------
+
+__global__ void extract_dc_y_kernel(const int16_t* coeffs, int16_t* dc_out,
+                                    int mcus_x, int mcus_y, int y_blocks_per_mcu) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = mcus_x * mcus_y * y_blocks_per_mcu;
+    if (idx >= total) return;
+
+    int y_blocks_per_row = mcus_x * ((y_blocks_per_mcu == 1) ? 1 : 2);
+    int mcu_y = idx / (mcus_x * y_blocks_per_mcu);
+    int rem = idx % (mcus_x * y_blocks_per_mcu);
+    int mcu_x = rem / y_blocks_per_mcu;
+    int yb = rem % y_blocks_per_mcu;
+
+    int bx, by;
+    if (y_blocks_per_mcu == 1) {         // 4:4:4
+        bx = mcu_x;
+        by = mcu_y;
+    } else if (y_blocks_per_mcu == 2) {  // 4:2:2
+        bx = mcu_x * 2 + yb;
+        by = mcu_y;
+    } else {                             // 4:2:0
+        bx = mcu_x * 2 + (yb & 1);
+        by = mcu_y * 2 + (yb >> 1);
+    }
+    int block_idx = by * y_blocks_per_row + bx;
+    dc_out[idx] = coeffs[block_idx * 64];
+}
+
+__global__ void write_dc_diff_y_kernel(int16_t* coeffs, const int16_t* dc_diffs,
+                                       int mcus_x, int mcus_y, int y_blocks_per_mcu) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = mcus_x * mcus_y * y_blocks_per_mcu;
+    if (idx >= total) return;
+
+    int y_blocks_per_row = mcus_x * ((y_blocks_per_mcu == 1) ? 1 : 2);
+    int mcu_y = idx / (mcus_x * y_blocks_per_mcu);
+    int rem = idx % (mcus_x * y_blocks_per_mcu);
+    int mcu_x = rem / y_blocks_per_mcu;
+    int yb = rem % y_blocks_per_mcu;
+
+    int bx, by;
+    if (y_blocks_per_mcu == 1) {         // 4:4:4
+        bx = mcu_x;
+        by = mcu_y;
+    } else if (y_blocks_per_mcu == 2) {  // 4:2:2
+        bx = mcu_x * 2 + yb;
+        by = mcu_y;
+    } else {                             // 4:2:0
+        bx = mcu_x * 2 + (yb & 1);
+        by = mcu_y * 2 + (yb >> 1);
+    }
+    int block_idx = by * y_blocks_per_row + bx;
+    coeffs[block_idx * 64] = dc_diffs[idx];
+}
+
+__global__ void extract_dc_c_kernel(const int16_t* coeffs, int16_t* dc_out, int num_blocks) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_blocks) return;
+    dc_out[idx] = coeffs[idx * 64];
+}
+
+__global__ void write_dc_diff_c_kernel(int16_t* coeffs, const int16_t* dc_diffs, int num_blocks) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_blocks) return;
+    coeffs[idx * 64] = dc_diffs[idx];
+}
+
+__global__ void adjacent_diff_kernel(int16_t* out, const int16_t* in, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    if (idx == 0)
+        out[0] = in[0];
+    else
+        out[idx] = in[idx] - in[idx - 1];
+}

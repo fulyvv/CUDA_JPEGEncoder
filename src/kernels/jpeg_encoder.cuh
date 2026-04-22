@@ -80,6 +80,18 @@ __global__ void dct_quant_zigzag_kernel(const uint8_t* plane, int16_t* out_zigza
 __global__ void compute_dc_diffs_kernel_y(int16_t* coeffs, int mcus_x, int mcus_y, int y_blocks_per_mcu);
 __global__ void compute_dc_diffs_kernel_c(int16_t* coeffs, int mcus_x, int mcus_y);
 
+// Parallel DC diff helpers: extract DC values in MCU scan order,
+// run exclusive_scan, then write back differences
+__global__ void extract_dc_y_kernel(const int16_t* coeffs, int16_t* dc_out,
+                                    int mcus_x, int mcus_y, int y_blocks_per_mcu);
+__global__ void write_dc_diff_y_kernel(int16_t* coeffs, const int16_t* dc_diffs,
+                                       int mcus_x, int mcus_y, int y_blocks_per_mcu);
+__global__ void extract_dc_c_kernel(const int16_t* coeffs, int16_t* dc_out, int num_blocks);
+__global__ void write_dc_diff_c_kernel(int16_t* coeffs, const int16_t* dc_diffs, int num_blocks);
+
+// Parallel adjacent difference: out[i] = in[i] - in[i-1] (out[0] = in[0])
+__global__ void adjacent_diff_kernel(int16_t* out, const int16_t* in, int n);
+
 // Device function for writing bits (declared in huffman_gpu.cu but usable here if needed)
 // Keeping kernels separate for modularity
 

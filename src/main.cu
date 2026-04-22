@@ -247,12 +247,41 @@ int main(int argc, char** argv) {
     });
 
     // ------------------------------------------------------------------
-    // 5.5 Compute DC differences in-place (serial per component)
+    // 5.5 Compute DC differences in-place (parallel via extract + scan + writeback)
     // ------------------------------------------------------------------
     time_gpu("DC differences", [&]() {
-        compute_dc_diffs_kernel_y<<<1, 1>>>(d_y_zigzag, mcus_x, mcus_y, y_blocks_per_mcu);
-        compute_dc_diffs_kernel_c<<<1, 1>>>(d_cb_zigzag, mcus_x, mcus_y);
-        compute_dc_diffs_kernel_c<<<1, 1>>>(d_cr_zigzag, mcus_x, mcus_y);
+        dim3 block_dc(256);
+
+        // Y: extract DC in MCU scan order → adjacent diff (out-of-place) → writeback
+        int num_y_total = num_mcus * y_blocks_per_mcu;
+        int16_t *d_dc_y, *d_dc_y_diff;
+        CHECK(cudaMalloc(&d_dc_y, num_y_total * sizeof(int16_t)));
+        CHECK(cudaMalloc(&d_dc_y_diff, num_y_total * sizeof(int16_t)));
+        dim3 grid_y((num_y_total + 255) / 256);
+        extract_dc_y_kernel<<<grid_y, block_dc>>>(d_y_zigzag, d_dc_y, mcus_x, mcus_y, y_blocks_per_mcu);
+        adjacent_diff_kernel<<<grid_y, block_dc>>>(d_dc_y_diff, d_dc_y, num_y_total);
+        write_dc_diff_y_kernel<<<grid_y, block_dc>>>(d_y_zigzag, d_dc_y_diff, mcus_x, mcus_y, y_blocks_per_mcu);
+        cudaFree(d_dc_y); cudaFree(d_dc_y_diff);
+
+        // Cb
+        int16_t *d_dc_cb, *d_dc_cb_diff;
+        CHECK(cudaMalloc(&d_dc_cb, num_c_blocks * sizeof(int16_t)));
+        CHECK(cudaMalloc(&d_dc_cb_diff, num_c_blocks * sizeof(int16_t)));
+        dim3 grid_c((num_c_blocks + 255) / 256);
+        extract_dc_c_kernel<<<grid_c, block_dc>>>(d_cb_zigzag, d_dc_cb, num_c_blocks);
+        adjacent_diff_kernel<<<grid_c, block_dc>>>(d_dc_cb_diff, d_dc_cb, num_c_blocks);
+        write_dc_diff_c_kernel<<<grid_c, block_dc>>>(d_cb_zigzag, d_dc_cb_diff, num_c_blocks);
+        cudaFree(d_dc_cb); cudaFree(d_dc_cb_diff);
+
+        // Cr
+        int16_t *d_dc_cr, *d_dc_cr_diff;
+        CHECK(cudaMalloc(&d_dc_cr, num_c_blocks * sizeof(int16_t)));
+        CHECK(cudaMalloc(&d_dc_cr_diff, num_c_blocks * sizeof(int16_t)));
+        extract_dc_c_kernel<<<grid_c, block_dc>>>(d_cr_zigzag, d_dc_cr, num_c_blocks);
+        adjacent_diff_kernel<<<grid_c, block_dc>>>(d_dc_cr_diff, d_dc_cr, num_c_blocks);
+        write_dc_diff_c_kernel<<<grid_c, block_dc>>>(d_cr_zigzag, d_dc_cr_diff, num_c_blocks);
+        cudaFree(d_dc_cr); cudaFree(d_dc_cr_diff);
+
         CHECK(cudaGetLastError());
     });
 
