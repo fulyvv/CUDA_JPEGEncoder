@@ -73,6 +73,10 @@ static void build_huffman_table(const uint8_t* bits, const uint8_t* vals,
 }
 
 void init_huffman_tables() {
+    static bool initialized = false;
+    if (initialized) return;
+    initialized = true;
+
     build_huffman_table(dc_luma_bits,   dc_luma_vals,   h_dc_luma,   12);
     build_huffman_table(dc_chroma_bits, dc_chroma_vals, h_dc_chroma, 12);
     build_huffman_table(ac_luma_bits,   ac_luma_vals,   h_ac_luma,   256);
