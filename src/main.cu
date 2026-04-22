@@ -1,0 +1,218 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <thrust/device_ptr.h>
+#include <thrust/scan.h>
+
+#include "io/bmp_reader.h"
+#include "kernels/jpeg_encoder.cuh"
+#include "kernels/huffman_gpu.cuh"
+#include "io/jpeg_writer.h"
+
+int main(int argc, char** argv) {
+    const char* input_path = (argc > 1) ? argv[1] : "../bgr8.bmp";
+    const char* output_path = (argc > 2) ? argv[2] : "output.jpg";
+
+    // Reorder quant tables from natural to zigzag order (required by JPEG DQT marker and our DCT kernel)
+    uint8_t luma_quant_zz[64];
+    uint8_t chroma_quant_zz[64];
+    for (int i = 0; i < 64; i++) {
+        luma_quant_zz[i] = h_luma_quant[h_zigzag[i]];
+        chroma_quant_zz[i] = h_chroma_quant[h_zigzag[i]];
+    }
+
+    // ------------------------------------------------------------------
+    // 1. Read BMP
+    // ------------------------------------------------------------------
+    BMPImage bmp;
+    if (!read_bmp(input_path, bmp)) {
+        fprintf(stderr, "Failed to read BMP\n");
+        return 1;
+    }
+    int width = bmp.width;
+    int height = bmp.height;
+    printf("Input: %dx%d BMP\n", width, height);
+
+    // Ensure dimensions are multiples of 16 (MCU size)
+    if (width % 16 != 0 || height % 16 != 0) {
+        fprintf(stderr, "Image dimensions must be multiples of 16\n");
+        return 1;
+    }
+
+    int mcus_x = width / 16;
+    int mcus_y = height / 16;
+    int num_mcus = mcus_x * mcus_y;
+    int y_blocks_x = width / 8;
+    int y_blocks_y = height / 8;
+    int num_y_blocks = y_blocks_x * y_blocks_y;
+    int c_blocks_x = width / 16;  // after 4:2:0 downsampling
+    int c_blocks_y = height / 16;
+    int num_c_blocks = c_blocks_x * c_blocks_y;
+
+    // ------------------------------------------------------------------
+    // 2. Allocate GPU memory
+    // ------------------------------------------------------------------
+    uint8_t *d_bgr, *d_y, *d_cb, *d_cr;
+    uint8_t *d_cb_ds, *d_cr_ds;
+    int16_t *d_y_zigzag, *d_cb_zigzag, *d_cr_zigzag;
+
+    CHECK(cudaMalloc(&d_bgr, width * height * 3));
+    CHECK(cudaMalloc(&d_y, width * height));
+    CHECK(cudaMalloc(&d_cb, width * height));
+    CHECK(cudaMalloc(&d_cr, width * height));
+    CHECK(cudaMalloc(&d_cb_ds, num_c_blocks * 64));
+    CHECK(cudaMalloc(&d_cr_ds, num_c_blocks * 64));
+    CHECK(cudaMalloc(&d_y_zigzag, num_y_blocks * 64 * sizeof(int16_t)));
+    CHECK(cudaMalloc(&d_cb_zigzag, num_c_blocks * 64 * sizeof(int16_t)));
+    CHECK(cudaMalloc(&d_cr_zigzag, num_c_blocks * 64 * sizeof(int16_t)));
+
+    // Quantization tables in device constant memory
+    uint8_t* d_luma_quant;
+    uint8_t* d_chroma_quant;
+    CHECK(cudaMalloc(&d_luma_quant, 64));
+    CHECK(cudaMalloc(&d_chroma_quant, 64));
+    CHECK(cudaMemcpy(d_luma_quant, luma_quant_zz, 64, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(d_chroma_quant, chroma_quant_zz, 64, cudaMemcpyHostToDevice));
+
+    // ------------------------------------------------------------------
+    // 3. Copy BGR to GPU and convert to YCbCr
+    // ------------------------------------------------------------------
+    CHECK(cudaMemcpy(d_bgr, bmp.bgr_data.data(), width * height * 3, cudaMemcpyHostToDevice));
+
+    dim3 block_rgb(16, 16);
+    dim3 grid_rgb((width + 15) / 16, (height + 15) / 16);
+    rgb_to_ycbcr_kernel<<<grid_rgb, block_rgb>>>(d_bgr, d_y, d_cb, d_cr, width, height);
+    CHECK(cudaGetLastError());
+
+    // ------------------------------------------------------------------
+    // 4. Chroma downsampling 4:2:0
+    // ------------------------------------------------------------------
+    dim3 block_ds(16, 16);
+    dim3 grid_ds((width/2 + 15) / 16, (height/2 + 15) / 16);
+    chroma_downsample_kernel<<<grid_ds, block_ds>>>(d_cb, d_cr, d_cb_ds, d_cr_ds, width, height);
+    CHECK(cudaGetLastError());
+
+    // ------------------------------------------------------------------
+    // 5. DCT + Quantization + ZigZag for Y, Cb, Cr
+    // ------------------------------------------------------------------
+    dim3 block_dct(8, 8);
+    dim3 grid_y(y_blocks_x, y_blocks_y);
+    dim3 grid_c(c_blocks_x, c_blocks_y);
+
+    dct_quant_zigzag_kernel<<<grid_y, block_dct>>>(d_y, d_y_zigzag, width, height, d_luma_quant);
+    CHECK(cudaGetLastError());
+
+    dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cb_ds, d_cb_zigzag, width/2, height/2, d_chroma_quant);
+    CHECK(cudaGetLastError());
+
+    dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cr_ds, d_cr_zigzag, width/2, height/2, d_chroma_quant);
+    CHECK(cudaGetLastError());
+
+    // ------------------------------------------------------------------
+    // 5.5 Compute DC differences in-place (serial per component)
+    // ------------------------------------------------------------------
+    compute_dc_diffs_kernel_y<<<1, 1>>>(d_y_zigzag, mcus_x, mcus_y);
+    compute_dc_diffs_kernel_c<<<1, 1>>>(d_cb_zigzag, mcus_x, mcus_y);
+    compute_dc_diffs_kernel_c<<<1, 1>>>(d_cr_zigzag, mcus_x, mcus_y);
+    CHECK(cudaGetLastError());
+
+    // ------------------------------------------------------------------
+    // 6. Initialize Huffman tables on GPU
+    // ------------------------------------------------------------------
+    init_huffman_tables();
+
+    // ------------------------------------------------------------------
+    // 7. GPU Huffman Encode (per MCU)
+    // ------------------------------------------------------------------
+    uint8_t* d_mcu_outputs;
+    int* d_mcu_sizes;
+    CHECK(cudaMalloc(&d_mcu_outputs, num_mcus * MAX_MCU_OUTPUT_BYTES));
+    CHECK(cudaMalloc(&d_mcu_sizes, num_mcus * sizeof(int)));
+    CHECK(cudaMemset(d_mcu_outputs, 0, num_mcus * MAX_MCU_OUTPUT_BYTES));
+    CHECK(cudaMemset(d_mcu_sizes, 0, num_mcus * sizeof(int)));
+
+    dim3 grid_huff(mcus_x, mcus_y);
+    dim3 block_huff(1, 1);
+    huffman_encode_mcu_kernel<<<grid_huff, block_huff>>>(
+        d_y_zigzag, d_cb_zigzag, d_cr_zigzag,
+        mcus_x, mcus_y,
+        d_mcu_outputs, d_mcu_sizes);
+    CHECK(cudaGetLastError());
+
+    // ------------------------------------------------------------------
+    // 8. Copy per-MCU raw bit buffers to host and compact on CPU
+    // ------------------------------------------------------------------
+    std::vector<uint8_t> h_mcu_outputs(num_mcus * MAX_MCU_OUTPUT_BYTES);
+    std::vector<int> h_mcu_sizes(num_mcus);
+    CHECK(cudaMemcpy(h_mcu_outputs.data(), d_mcu_outputs, num_mcus * MAX_MCU_OUTPUT_BYTES, cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(h_mcu_sizes.data(), d_mcu_sizes, num_mcus * sizeof(int), cudaMemcpyDeviceToHost));
+
+    // Compute total bits
+    int total_bits = 0;
+    for (int i = 0; i < num_mcus; i++) {
+        total_bits += h_mcu_sizes[i];
+    }
+    printf("Total entropy coded bits: %d (%.1f KB)\n", total_bits, total_bits / 8.0 / 1024.0);
+
+    // Bit-level compaction into continuous bitstream
+    std::vector<uint8_t> h_bitstream((total_bits + 7) / 8, 0);
+    int global_bit_pos = 0;
+    for (int mcu = 0; mcu < num_mcus; mcu++) {
+        int bits = h_mcu_sizes[mcu];
+        const uint8_t* src = h_mcu_outputs.data() + mcu * MAX_MCU_OUTPUT_BYTES;
+        for (int b = 0; b < bits; b++) {
+            int src_byte = b / 8;
+            int src_bit = 7 - (b % 8);  // MSB first
+            int bit = (src[src_byte] >> src_bit) & 1;
+
+            int dst_byte = global_bit_pos / 8;
+            int dst_bit = 7 - (global_bit_pos % 8);
+            h_bitstream[dst_byte] |= (bit << dst_bit);
+            global_bit_pos++;
+        }
+    }
+
+    // Byte align: fill remaining bits with 1s
+    if (global_bit_pos % 8 != 0) {
+        int dst_byte = global_bit_pos / 8;
+        int remaining = 8 - (global_bit_pos % 8);
+        h_bitstream[dst_byte] |= (0xFF >> (8 - remaining));
+        global_bit_pos += remaining;
+    }
+
+    // 0xFF stuffing
+    std::vector<uint8_t> h_stuffed;
+    h_stuffed.reserve(h_bitstream.size() + h_bitstream.size() / 256);
+    for (int i = 0; i < global_bit_pos / 8; i++) {
+        h_stuffed.push_back(h_bitstream[i]);
+        if (h_bitstream[i] == 0xFF) {
+            h_stuffed.push_back(0x00);
+        }
+    }
+
+    printf("Total entropy coded size: %zu bytes\n", h_stuffed.size());
+
+    // ------------------------------------------------------------------
+    // 9. Write JPEG file
+    // ------------------------------------------------------------------
+    if (!write_jpeg_file(output_path, width, height,
+                         h_stuffed.data(), h_stuffed.size(),
+                         luma_quant_zz, chroma_quant_zz)) {
+        fprintf(stderr, "Failed to write JPEG\n");
+        return 1;
+    }
+
+    printf("Output written to: %s\n", output_path);
+
+    // ------------------------------------------------------------------
+    // Cleanup
+    // ------------------------------------------------------------------
+    cudaFree(d_bgr); cudaFree(d_y); cudaFree(d_cb); cudaFree(d_cr);
+    cudaFree(d_cb_ds); cudaFree(d_cr_ds);
+    cudaFree(d_y_zigzag); cudaFree(d_cb_zigzag); cudaFree(d_cr_zigzag);
+    cudaFree(d_luma_quant); cudaFree(d_chroma_quant);
+    cudaFree(d_mcu_outputs); cudaFree(d_mcu_sizes);
+
+    return 0;
+}
