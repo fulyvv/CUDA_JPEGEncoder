@@ -105,9 +105,18 @@ def verify_jpeg(path):
     print(f"  Image dimensions: {width}x{height}")
     print(f"  Entropy data size: {next((s[1] for s in segments if s[0]=='SOS_DATA'), 0)} bytes")
 
-    # Verify no consecutive 0xFF without stuffing (except valid markers)
+    # Verify no consecutive 0xFF without stuffing in entropy data only
+    # Find entropy data range
+    entropy_start = 0
+    entropy_end = len(data)
+    for seg in segments:
+        if seg[0] == 'SOS_DATA':
+            entropy_start = seg[2]
+            entropy_end = seg[2] + seg[1]
+            break
+
     ff_count = 0
-    for i in range(len(data) - 1):
+    for i in range(entropy_start, entropy_end - 1):
         if data[i] == 0xFF:
             if data[i+1] == 0x00:
                 continue  # valid stuffing

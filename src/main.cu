@@ -10,16 +10,42 @@
 #include "kernels/huffman_gpu.cuh"
 #include "io/jpeg_writer.h"
 
+void scale_quant_table(uint8_t* dst, const uint8_t* src, int quality) {
+    float scale;
+    if (quality < 50)
+        scale = 50.0f / quality;
+    else
+        scale = 2.0f - quality / 50.0f;
+
+    for (int i = 0; i < 64; i++) {
+        int v = (int)roundf(src[i] * scale);
+        if (v < 1) v = 1;
+        if (v > 255) v = 255;
+        dst[i] = (uint8_t)v;
+    }
+}
+
 int main(int argc, char** argv) {
     const char* input_path = (argc > 1) ? argv[1] : "../bgr8.bmp";
     const char* output_path = (argc > 2) ? argv[2] : "output.jpg";
+    int quality = (argc > 3) ? atoi(argv[3]) : 75;
+    if (quality < 1 || quality > 100) {
+        fprintf(stderr, "Quality must be between 1 and 100\n");
+        return 1;
+    }
+    printf("Quality factor: %d\n", quality);
 
-    // Reorder quant tables from natural to zigzag order (required by JPEG DQT marker and our DCT kernel)
+    // Scale quant tables by quality factor, then reorder from natural to zigzag order
+    uint8_t luma_quant_natural[64];
+    uint8_t chroma_quant_natural[64];
+    scale_quant_table(luma_quant_natural, h_luma_quant, quality);
+    scale_quant_table(chroma_quant_natural, h_chroma_quant, quality);
+
     uint8_t luma_quant_zz[64];
     uint8_t chroma_quant_zz[64];
     for (int i = 0; i < 64; i++) {
-        luma_quant_zz[i] = h_luma_quant[h_zigzag[i]];
-        chroma_quant_zz[i] = h_chroma_quant[h_zigzag[i]];
+        luma_quant_zz[i] = luma_quant_natural[h_zigzag[i]];
+        chroma_quant_zz[i] = chroma_quant_natural[h_zigzag[i]];
     }
 
     // ------------------------------------------------------------------
