@@ -4,11 +4,18 @@
 #include <chrono>
 #include <thrust/device_ptr.h>
 #include <thrust/scan.h>
+#include <thrust/reduce.h>
 
 #include "io/bmp_reader.h"
 #include "kernels/jpeg_encoder.cuh"
 #include "kernels/huffman_gpu.cuh"
 #include "io/jpeg_writer.h"
+
+__global__ void compute_byte_sizes_kernel(const int* bit_sizes, int* byte_sizes, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    byte_sizes[idx] = (bit_sizes[idx] + 7) / 8;
+}
 
 void scale_quant_table(uint8_t* dst, const uint8_t* src, int quality) {
     float scale;
@@ -314,54 +321,89 @@ int main(int argc, char** argv) {
     });
 
     // ------------------------------------------------------------------
-    // 8. Copy per-MCU raw bit buffers to host and compact on CPU
+    // 8. GPU byte compaction + CPU bit compaction + 0xFF stuffing
     // ------------------------------------------------------------------
-    std::vector<uint8_t> h_mcu_outputs(num_mcus * MAX_MCU_OUTPUT_BYTES);
-    std::vector<int> h_mcu_sizes(num_mcus);
-    time_gpu("cudaMemcpy D->H", [&]() {
-        CHECK(cudaMemcpy(h_mcu_outputs.data(), d_mcu_outputs, num_mcus * MAX_MCU_OUTPUT_BYTES, cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> h_stuffed;
+    int* d_mcu_byte_offsets;
+    CHECK(cudaMalloc(&d_mcu_byte_offsets, num_mcus * sizeof(int)));
+
+    // --- GPU byte compaction + small D->H ---
+    std::vector<uint8_t> h_compacted;
+    std::vector<int> h_mcu_sizes;
+    int total_bits = 0;
+
+    time_gpu("GPU byte compaction + D->H", [&]() {
+        // Compute byte sizes: used_bytes = (bits + 7) / 8
+        int* d_mcu_byte_sizes;
+        CHECK(cudaMalloc(&d_mcu_byte_sizes, num_mcus * sizeof(int)));
+        dim3 block_bc(256);
+        dim3 grid_bc((num_mcus + 255) / 256);
+        compute_byte_sizes_kernel<<<grid_bc, block_bc>>>(d_mcu_sizes, d_mcu_byte_sizes, num_mcus);
+
+        // Compute byte offsets via exclusive scan
+        thrust::device_ptr<int> byte_sizes_ptr(d_mcu_byte_sizes);
+        thrust::device_ptr<int> byte_offsets_ptr(d_mcu_byte_offsets);
+        thrust::exclusive_scan(byte_sizes_ptr, byte_sizes_ptr + num_mcus, byte_offsets_ptr);
+
+        // Total compacted bytes
+        int total_bytes = thrust::reduce(byte_sizes_ptr, byte_sizes_ptr + num_mcus);
+
+        // Allocate compacted buffer and copy used bytes from each MCU
+        uint8_t* d_compacted;
+        CHECK(cudaMalloc(&d_compacted, total_bytes));
+        compact_mcu_kernel<<<grid_bc, block_bc>>>(
+            d_mcu_outputs, d_mcu_sizes, d_mcu_byte_offsets, num_mcus, d_compacted);
+        CHECK(cudaGetLastError());
+        cudaFree(d_mcu_byte_sizes);
+
+        // Copy compacted bytes + bit sizes to host (much smaller than 32MB)
+        h_compacted.resize(total_bytes);
+        h_mcu_sizes.resize(num_mcus);
+        CHECK(cudaMemcpy(h_compacted.data(), d_compacted, total_bytes, cudaMemcpyDeviceToHost));
         CHECK(cudaMemcpy(h_mcu_sizes.data(), d_mcu_sizes, num_mcus * sizeof(int), cudaMemcpyDeviceToHost));
+        cudaFree(d_compacted);
+
+        // Compute total bits
+        for (int i = 0; i < num_mcus; i++) total_bits += h_mcu_sizes[i];
     });
 
-    // Compute total bits
-    int total_bits = 0;
-    for (int i = 0; i < num_mcus; i++) {
-        total_bits += h_mcu_sizes[i];
-    }
     printf("Total entropy coded bits: %d (%.1f KB)\n", total_bits, total_bits / 8.0 / 1024.0);
 
-    // Bit-level compaction into continuous bitstream
+    // --- CPU bit-level compaction (optimized: no division per bit) ---
     std::vector<uint8_t> h_bitstream((total_bits + 7) / 8, 0);
     int global_bit_pos = 0;
     time_cpu("CPU bit compaction", [&]() {
+        int compacted_offset = 0;
+        int dst_byte = 0, dst_bit = 7;
         for (int mcu = 0; mcu < num_mcus; mcu++) {
             int bits = h_mcu_sizes[mcu];
-            const uint8_t* src = h_mcu_outputs.data() + mcu * MAX_MCU_OUTPUT_BYTES;
+            const uint8_t* src = h_compacted.data() + compacted_offset;
+            int src_byte = 0, src_bit = 7;
             for (int b = 0; b < bits; b++) {
-                int src_byte = b / 8;
-                int src_bit = 7 - (b % 8);  // MSB first
                 int bit = (src[src_byte] >> src_bit) & 1;
-
-                int dst_byte = global_bit_pos / 8;
-                int dst_bit = 7 - (global_bit_pos % 8);
                 h_bitstream[dst_byte] |= (bit << dst_bit);
-                global_bit_pos++;
+                src_bit--;
+                if (src_bit < 0) { src_bit = 7; src_byte++; }
+                dst_bit--;
+                if (dst_bit < 0) { dst_bit = 7; dst_byte++; }
             }
+            compacted_offset += (bits + 7) / 8;
         }
-
-        // Byte align: fill remaining bits with 1s
-        if (global_bit_pos % 8 != 0) {
-            int dst_byte = global_bit_pos / 8;
-            int remaining = 8 - (global_bit_pos % 8);
-            h_bitstream[dst_byte] |= (0xFF >> (8 - remaining));
-            global_bit_pos += remaining;
-        }
+        global_bit_pos = dst_byte * 8 + (7 - dst_bit);
     });
 
-    // 0xFF stuffing
-    std::vector<uint8_t> h_stuffed;
-    h_stuffed.reserve(h_bitstream.size() + h_bitstream.size() / 256);
+    // Byte align: fill remaining bits with 1s
+    if (global_bit_pos % 8 != 0) {
+        int dst_byte = global_bit_pos / 8;
+        int remaining = 8 - (global_bit_pos % 8);
+        h_bitstream[dst_byte] |= (0xFF >> (8 - remaining));
+        global_bit_pos += remaining;
+    }
+
+    // 0xFF stuffing on CPU
     time_cpu("0xFF stuffing", [&]() {
+        h_stuffed.clear();
+        h_stuffed.reserve(h_bitstream.size() + h_bitstream.size() / 256);
         for (int i = 0; i < global_bit_pos / 8; i++) {
             h_stuffed.push_back(h_bitstream[i]);
             if (h_bitstream[i] == 0xFF) {
@@ -371,6 +413,11 @@ int main(int argc, char** argv) {
     });
 
     printf("Total entropy coded size: %zu bytes\n", h_stuffed.size());
+
+    // Clean up per-MCU buffers
+    cudaFree(d_mcu_outputs);
+    cudaFree(d_mcu_sizes);
+    cudaFree(d_mcu_byte_offsets);
 
     // ------------------------------------------------------------------
     // 9. Write JPEG file

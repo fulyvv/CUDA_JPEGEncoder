@@ -255,23 +255,24 @@ __global__ void huffman_encode_mcu_kernel(
 }
 
 // ------------------------------------------------------------------
-// Compact kernel: copy per-MCU data to continuous output using offsets
+// Compact kernel: copy used bytes from per-MCU buffers to continuous buffer
+// mcu_sizes is in BITS; used_bytes = (bits + 7) / 8
 // ------------------------------------------------------------------
 __global__ void compact_mcu_kernel(
     const uint8_t* mcu_outputs,
     const int* mcu_sizes,
     const int* mcu_offsets,
     int num_mcus,
-    uint8_t* out_bitstream
+    uint8_t* out_buffer
 ) {
     int mcu_idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (mcu_idx >= num_mcus) return;
 
     const uint8_t* src = mcu_outputs + mcu_idx * MAX_MCU_OUTPUT_BYTES;
-    uint8_t* dst = out_bitstream + mcu_offsets[mcu_idx];
-    int size = mcu_sizes[mcu_idx];
+    uint8_t* dst = out_buffer + mcu_offsets[mcu_idx];
+    int size_bytes = (mcu_sizes[mcu_idx] + 7) / 8;
 
-    for (int i = 0; i < size; i++) {
+    for (int i = 0; i < size_bytes; i++) {
         dst[i] = src[i];
     }
 }
