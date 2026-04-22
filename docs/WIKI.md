@@ -813,8 +813,30 @@ nvcc -O2 -std=c++17 -Xcompiler "/Zc:preprocessor" -I src \
   src/io/bmp_reader.cpp src/io/jpeg_writer.cpp
 
 # 运行
-./jpeg_encoder.exe path/to/input.bmp path/to/output.jpg
+./jpeg_encoder.exe path/to/input.bmp path/to/output.jpg [quality] [sampling_mode]
+
+# 示例
+./jpeg_encoder.exe ../bgr8.bmp output.jpg         # 默认 quality=75, 4:2:0
+./jpeg_encoder.exe ../bgr8.bmp output.jpg 85      # quality=85, 4:2:0
+./jpeg_encoder.exe ../bgr8.bmp output.jpg 75 422  # quality=75, 4:2:2
+./jpeg_encoder.exe ../bgr8.bmp output.jpg 95 444  # quality=95, 4:4:4
 ```
+
+**参数说明：**
+
+| 位置 | 参数 | 范围/可选值 | 默认值 |
+|------|------|------------|--------|
+| 1 | `input.bmp` | 24 位 BGR BMP 文件路径 | 必填 |
+| 2 | `output.jpg` | 输出 JPEG 文件路径 | 必填 |
+| 3 | `quality` | 1 ~ 100 | 75 |
+| 4 | `sampling_mode` | `420` / `422` / `444` | `420` |
+
+**质量因子（quality）**：数值越大，量化步长越小，图像质量越高，文件越大。质量 50 对应标准 JPEG 默认量化表。
+
+**采样模式**：
+- `420`：色度 2x2 平均下采样，文件最小，默认
+- `422`：色度水平方向 2:1 下采样，文件中等
+- `444`：无色度下采样，文件最大，细节最丰富
 
 ### 9.2 CMake 构建（推荐）
 
@@ -824,7 +846,7 @@ cmake .. -DCMAKE_CUDA_ARCHITECTURES=86  # 根据你的 GPU 调整
 cmake --build . --config Release
 
 # 运行
-./Release/jpeg_encoder.exe ../bgr8.bmp output.jpg
+./Release/jpeg_encoder.exe ../bgr8.bmp output.jpg 75 420
 ```
 
 ### 9.3 运行测试

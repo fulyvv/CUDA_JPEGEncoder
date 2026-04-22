@@ -1,0 +1,34 @@
+# Build artifacts
+build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.vcxproj
+*.sln
+*.dir/
+
+# Compiled binaries
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+
+# Output files
+output*.jpg
+output*.jpeg
+output*.bmp
+
+# Test artifacts
+test_*.bmp
+test_*.jpg
+
+# IDE
+.vs/
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
