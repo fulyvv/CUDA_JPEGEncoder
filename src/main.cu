@@ -23,6 +23,34 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------
+    // Timing helpers
+    // ------------------------------------------------------------------
+    auto time_gpu = [&](const char* name, auto&& lambda) {
+        cudaEvent_t start, stop;
+        cudaEventCreate(&start);
+        cudaEventCreate(&stop);
+        cudaEventRecord(start);
+        lambda();
+        cudaEventRecord(stop);
+        cudaEventSynchronize(stop);
+        float ms;
+        cudaEventElapsedTime(&ms, start, stop);
+        printf("[TIMER] %s: %.3f ms\n", name, ms);
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+    };
+
+    auto time_cpu = [&](const char* name, auto&& lambda) {
+        auto t1 = std::chrono::high_resolution_clock::now();
+        lambda();
+        auto t2 = std::chrono::high_resolution_clock::now();
+        auto ms = std::chrono::duration<float, std::milli>(t2 - t1).count();
+        printf("[TIMER] %s: %.3f ms\n", name, ms);
+    };
+
+    auto total_start = std::chrono::high_resolution_clock::now();
+
+    // ------------------------------------------------------------------
     // 1. Read BMP
     // ------------------------------------------------------------------
     BMPImage bmp;
@@ -78,20 +106,26 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------
     // 3. Copy BGR to GPU and convert to YCbCr
     // ------------------------------------------------------------------
-    CHECK(cudaMemcpy(d_bgr, bmp.bgr_data.data(), width * height * 3, cudaMemcpyHostToDevice));
+    time_gpu("cudaMemcpy H->D", [&]() {
+        CHECK(cudaMemcpy(d_bgr, bmp.bgr_data.data(), width * height * 3, cudaMemcpyHostToDevice));
+    });
 
     dim3 block_rgb(16, 16);
     dim3 grid_rgb((width + 15) / 16, (height + 15) / 16);
-    rgb_to_ycbcr_kernel<<<grid_rgb, block_rgb>>>(d_bgr, d_y, d_cb, d_cr, width, height);
-    CHECK(cudaGetLastError());
+    time_gpu("RGB->YCbCr", [&]() {
+        rgb_to_ycbcr_kernel<<<grid_rgb, block_rgb>>>(d_bgr, d_y, d_cb, d_cr, width, height);
+        CHECK(cudaGetLastError());
+    });
 
     // ------------------------------------------------------------------
     // 4. Chroma downsampling 4:2:0
     // ------------------------------------------------------------------
     dim3 block_ds(16, 16);
     dim3 grid_ds((width/2 + 15) / 16, (height/2 + 15) / 16);
-    chroma_downsample_kernel<<<grid_ds, block_ds>>>(d_cb, d_cr, d_cb_ds, d_cr_ds, width, height);
-    CHECK(cudaGetLastError());
+    time_gpu("Chroma downsample", [&]() {
+        chroma_downsample_kernel<<<grid_ds, block_ds>>>(d_cb, d_cr, d_cb_ds, d_cr_ds, width, height);
+        CHECK(cudaGetLastError());
+    });
 
     // ------------------------------------------------------------------
     // 5. DCT + Quantization + ZigZag for Y, Cb, Cr
@@ -100,27 +134,37 @@ int main(int argc, char** argv) {
     dim3 grid_y(y_blocks_x, y_blocks_y);
     dim3 grid_c(c_blocks_x, c_blocks_y);
 
-    dct_quant_zigzag_kernel<<<grid_y, block_dct>>>(d_y, d_y_zigzag, width, height, d_luma_quant);
-    CHECK(cudaGetLastError());
+    time_gpu("DCT+Quant+ZigZag (Y)", [&]() {
+        dct_quant_zigzag_kernel<<<grid_y, block_dct>>>(d_y, d_y_zigzag, width, height, d_luma_quant);
+        CHECK(cudaGetLastError());
+    });
 
-    dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cb_ds, d_cb_zigzag, width/2, height/2, d_chroma_quant);
-    CHECK(cudaGetLastError());
+    time_gpu("DCT+Quant+ZigZag (Cb)", [&]() {
+        dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cb_ds, d_cb_zigzag, width/2, height/2, d_chroma_quant);
+        CHECK(cudaGetLastError());
+    });
 
-    dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cr_ds, d_cr_zigzag, width/2, height/2, d_chroma_quant);
-    CHECK(cudaGetLastError());
+    time_gpu("DCT+Quant+ZigZag (Cr)", [&]() {
+        dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cr_ds, d_cr_zigzag, width/2, height/2, d_chroma_quant);
+        CHECK(cudaGetLastError());
+    });
 
     // ------------------------------------------------------------------
     // 5.5 Compute DC differences in-place (serial per component)
     // ------------------------------------------------------------------
-    compute_dc_diffs_kernel_y<<<1, 1>>>(d_y_zigzag, mcus_x, mcus_y);
-    compute_dc_diffs_kernel_c<<<1, 1>>>(d_cb_zigzag, mcus_x, mcus_y);
-    compute_dc_diffs_kernel_c<<<1, 1>>>(d_cr_zigzag, mcus_x, mcus_y);
-    CHECK(cudaGetLastError());
+    time_gpu("DC differences", [&]() {
+        compute_dc_diffs_kernel_y<<<1, 1>>>(d_y_zigzag, mcus_x, mcus_y);
+        compute_dc_diffs_kernel_c<<<1, 1>>>(d_cb_zigzag, mcus_x, mcus_y);
+        compute_dc_diffs_kernel_c<<<1, 1>>>(d_cr_zigzag, mcus_x, mcus_y);
+        CHECK(cudaGetLastError());
+    });
 
     // ------------------------------------------------------------------
     // 6. Initialize Huffman tables on GPU
     // ------------------------------------------------------------------
-    init_huffman_tables();
+    time_cpu("Init Huffman tables", [&]() {
+        init_huffman_tables();
+    });
 
     // ------------------------------------------------------------------
     // 7. GPU Huffman Encode (per MCU)
@@ -134,19 +178,23 @@ int main(int argc, char** argv) {
 
     dim3 grid_huff(mcus_x, mcus_y);
     dim3 block_huff(1, 1);
-    huffman_encode_mcu_kernel<<<grid_huff, block_huff>>>(
-        d_y_zigzag, d_cb_zigzag, d_cr_zigzag,
-        mcus_x, mcus_y,
-        d_mcu_outputs, d_mcu_sizes);
-    CHECK(cudaGetLastError());
+    time_gpu("Huffman encode", [&]() {
+        huffman_encode_mcu_kernel<<<grid_huff, block_huff>>>(
+            d_y_zigzag, d_cb_zigzag, d_cr_zigzag,
+            mcus_x, mcus_y,
+            d_mcu_outputs, d_mcu_sizes);
+        CHECK(cudaGetLastError());
+    });
 
     // ------------------------------------------------------------------
     // 8. Copy per-MCU raw bit buffers to host and compact on CPU
     // ------------------------------------------------------------------
     std::vector<uint8_t> h_mcu_outputs(num_mcus * MAX_MCU_OUTPUT_BYTES);
     std::vector<int> h_mcu_sizes(num_mcus);
-    CHECK(cudaMemcpy(h_mcu_outputs.data(), d_mcu_outputs, num_mcus * MAX_MCU_OUTPUT_BYTES, cudaMemcpyDeviceToHost));
-    CHECK(cudaMemcpy(h_mcu_sizes.data(), d_mcu_sizes, num_mcus * sizeof(int), cudaMemcpyDeviceToHost));
+    time_gpu("cudaMemcpy D->H", [&]() {
+        CHECK(cudaMemcpy(h_mcu_outputs.data(), d_mcu_outputs, num_mcus * MAX_MCU_OUTPUT_BYTES, cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(h_mcu_sizes.data(), d_mcu_sizes, num_mcus * sizeof(int), cudaMemcpyDeviceToHost));
+    });
 
     // Compute total bits
     int total_bits = 0;
@@ -158,52 +206,62 @@ int main(int argc, char** argv) {
     // Bit-level compaction into continuous bitstream
     std::vector<uint8_t> h_bitstream((total_bits + 7) / 8, 0);
     int global_bit_pos = 0;
-    for (int mcu = 0; mcu < num_mcus; mcu++) {
-        int bits = h_mcu_sizes[mcu];
-        const uint8_t* src = h_mcu_outputs.data() + mcu * MAX_MCU_OUTPUT_BYTES;
-        for (int b = 0; b < bits; b++) {
-            int src_byte = b / 8;
-            int src_bit = 7 - (b % 8);  // MSB first
-            int bit = (src[src_byte] >> src_bit) & 1;
+    time_cpu("CPU bit compaction", [&]() {
+        for (int mcu = 0; mcu < num_mcus; mcu++) {
+            int bits = h_mcu_sizes[mcu];
+            const uint8_t* src = h_mcu_outputs.data() + mcu * MAX_MCU_OUTPUT_BYTES;
+            for (int b = 0; b < bits; b++) {
+                int src_byte = b / 8;
+                int src_bit = 7 - (b % 8);  // MSB first
+                int bit = (src[src_byte] >> src_bit) & 1;
 
-            int dst_byte = global_bit_pos / 8;
-            int dst_bit = 7 - (global_bit_pos % 8);
-            h_bitstream[dst_byte] |= (bit << dst_bit);
-            global_bit_pos++;
+                int dst_byte = global_bit_pos / 8;
+                int dst_bit = 7 - (global_bit_pos % 8);
+                h_bitstream[dst_byte] |= (bit << dst_bit);
+                global_bit_pos++;
+            }
         }
-    }
 
-    // Byte align: fill remaining bits with 1s
-    if (global_bit_pos % 8 != 0) {
-        int dst_byte = global_bit_pos / 8;
-        int remaining = 8 - (global_bit_pos % 8);
-        h_bitstream[dst_byte] |= (0xFF >> (8 - remaining));
-        global_bit_pos += remaining;
-    }
+        // Byte align: fill remaining bits with 1s
+        if (global_bit_pos % 8 != 0) {
+            int dst_byte = global_bit_pos / 8;
+            int remaining = 8 - (global_bit_pos % 8);
+            h_bitstream[dst_byte] |= (0xFF >> (8 - remaining));
+            global_bit_pos += remaining;
+        }
+    });
 
     // 0xFF stuffing
     std::vector<uint8_t> h_stuffed;
     h_stuffed.reserve(h_bitstream.size() + h_bitstream.size() / 256);
-    for (int i = 0; i < global_bit_pos / 8; i++) {
-        h_stuffed.push_back(h_bitstream[i]);
-        if (h_bitstream[i] == 0xFF) {
-            h_stuffed.push_back(0x00);
+    time_cpu("0xFF stuffing", [&]() {
+        for (int i = 0; i < global_bit_pos / 8; i++) {
+            h_stuffed.push_back(h_bitstream[i]);
+            if (h_bitstream[i] == 0xFF) {
+                h_stuffed.push_back(0x00);
+            }
         }
-    }
+    });
 
     printf("Total entropy coded size: %zu bytes\n", h_stuffed.size());
 
     // ------------------------------------------------------------------
     // 9. Write JPEG file
     // ------------------------------------------------------------------
-    if (!write_jpeg_file(output_path, width, height,
-                         h_stuffed.data(), h_stuffed.size(),
-                         luma_quant_zz, chroma_quant_zz)) {
-        fprintf(stderr, "Failed to write JPEG\n");
-        return 1;
-    }
+    time_cpu("File write", [&]() {
+        if (!write_jpeg_file(output_path, width, height,
+                             h_stuffed.data(), h_stuffed.size(),
+                             luma_quant_zz, chroma_quant_zz)) {
+            fprintf(stderr, "Failed to write JPEG\n");
+            exit(1);
+        }
+    });
 
     printf("Output written to: %s\n", output_path);
+
+    auto total_end = std::chrono::high_resolution_clock::now();
+    auto total_ms = std::chrono::duration<float, std::milli>(total_end - total_start).count();
+    printf("[TIMER] Total end-to-end: %.3f ms\n", total_ms);
 
     // ------------------------------------------------------------------
     // Cleanup
