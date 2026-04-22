@@ -125,7 +125,7 @@ def verify_jpeg(path):
             ff_count += 1
     print(f"  Invalid 0xFF sequences: {ff_count}")
 
-    return ff_count == 0 and dht_count == 4 and dqt_count == 2 and width == 2048 and height == 2048
+    return ff_count == 0 and dht_count == 4 and dqt_count == 2 and width > 0 and height > 0
 
 if __name__ == '__main__':
     path = sys.argv[1] if len(sys.argv) > 1 else '../output.jpg'

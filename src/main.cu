@@ -84,15 +84,44 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Failed to read BMP\n");
         return 1;
     }
+    int orig_width = bmp.width;
+    int orig_height = bmp.height;
+    printf("Input: %dx%d BMP\n", orig_width, orig_height);
+
+    // Pad dimensions to multiples of 16 (MCU size for 4:2:0)
+    int padded_w = ((orig_width + 15) / 16) * 16;
+    int padded_h = ((orig_height + 15) / 16) * 16;
+
+    if (padded_w != orig_width || padded_h != orig_height) {
+        printf("Padding to %dx%d\n", padded_w, padded_h);
+        std::vector<uint8_t> padded_data(padded_w * padded_h * 3);
+        for (int y = 0; y < orig_height; y++) {
+            // Copy existing row
+            memcpy(padded_data.data() + y * padded_w * 3,
+                   bmp.bgr_data.data() + y * orig_width * 3,
+                   orig_width * 3);
+            // Right padding: replicate last pixel
+            for (int x = orig_width; x < padded_w; x++) {
+                int src_idx = (y * orig_width + (orig_width - 1)) * 3;
+                int dst_idx = (y * padded_w + x) * 3;
+                padded_data[dst_idx]     = bmp.bgr_data[src_idx];
+                padded_data[dst_idx + 1] = bmp.bgr_data[src_idx + 1];
+                padded_data[dst_idx + 2] = bmp.bgr_data[src_idx + 2];
+            }
+        }
+        // Bottom padding: replicate last row
+        for (int y = orig_height; y < padded_h; y++) {
+            memcpy(padded_data.data() + y * padded_w * 3,
+                   padded_data.data() + (orig_height - 1) * padded_w * 3,
+                   padded_w * 3);
+        }
+        bmp.bgr_data = std::move(padded_data);
+        bmp.width = padded_w;
+        bmp.height = padded_h;
+    }
+
     int width = bmp.width;
     int height = bmp.height;
-    printf("Input: %dx%d BMP\n", width, height);
-
-    // Ensure dimensions are multiples of 16 (MCU size)
-    if (width % 16 != 0 || height % 16 != 0) {
-        fprintf(stderr, "Image dimensions must be multiples of 16\n");
-        return 1;
-    }
 
     int mcus_x = width / 16;
     int mcus_y = height / 16;
@@ -275,7 +304,7 @@ int main(int argc, char** argv) {
     // 9. Write JPEG file
     // ------------------------------------------------------------------
     time_cpu("File write", [&]() {
-        if (!write_jpeg_file(output_path, width, height,
+        if (!write_jpeg_file(output_path, orig_width, orig_height,
                              h_stuffed.data(), h_stuffed.size(),
                              luma_quant_zz, chroma_quant_zz)) {
             fprintf(stderr, "Failed to write JPEG\n");
