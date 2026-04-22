@@ -33,7 +33,15 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Quality must be between 1 and 100\n");
         return 1;
     }
-    printf("Quality factor: %d\n", quality);
+    // Parse sampling mode: 420, 422, 444
+    int sampling_mode = 0; // 0=420, 1=422, 2=444
+    if (argc > 4) {
+        int mode = atoi(argv[4]);
+        if (mode == 420 || mode == 422 || mode == 444) {
+            sampling_mode = (mode == 444) ? 2 : (mode == 422) ? 1 : 0;
+        }
+    }
+    printf("Sampling mode: %s\n", (sampling_mode == 2) ? "4:4:4" : (sampling_mode == 1) ? "4:2:2" : "4:2:0");
 
     // Scale quant tables by quality factor, then reorder from natural to zigzag order
     uint8_t luma_quant_natural[64];
@@ -88,9 +96,14 @@ int main(int argc, char** argv) {
     int orig_height = bmp.height;
     printf("Input: %dx%d BMP\n", orig_width, orig_height);
 
-    // Pad dimensions to multiples of 16 (MCU size for 4:2:0)
-    int padded_w = ((orig_width + 15) / 16) * 16;
-    int padded_h = ((orig_height + 15) / 16) * 16;
+    // MCU size depends on sampling mode
+    int mcu_w = (sampling_mode == 2) ? 8 : 16;
+    int mcu_h = (sampling_mode == 1) ? 8 : (sampling_mode == 2) ? 8 : 16;
+    int y_blocks_per_mcu = (sampling_mode == 2) ? 1 : (sampling_mode == 1) ? 2 : 4;
+
+    // Pad dimensions to multiples of MCU size
+    int padded_w = ((orig_width + mcu_w - 1) / mcu_w) * mcu_w;
+    int padded_h = ((orig_height + mcu_h - 1) / mcu_h) * mcu_h;
 
     if (padded_w != orig_width || padded_h != orig_height) {
         printf("Padding to %dx%d\n", padded_w, padded_h);
@@ -123,14 +136,25 @@ int main(int argc, char** argv) {
     int width = bmp.width;
     int height = bmp.height;
 
-    int mcus_x = width / 16;
-    int mcus_y = height / 16;
+    int mcus_x = width / mcu_w;
+    int mcus_y = height / mcu_h;
     int num_mcus = mcus_x * mcus_y;
     int y_blocks_x = width / 8;
     int y_blocks_y = height / 8;
     int num_y_blocks = y_blocks_x * y_blocks_y;
-    int c_blocks_x = width / 16;  // after 4:2:0 downsampling
-    int c_blocks_y = height / 16;
+
+    // Chroma block dimensions depend on sampling mode
+    int c_blocks_x, c_blocks_y;
+    if (sampling_mode == 2) {        // 4:4:4
+        c_blocks_x = width / 8;
+        c_blocks_y = height / 8;
+    } else if (sampling_mode == 1) { // 4:2:2
+        c_blocks_x = width / 16;
+        c_blocks_y = height / 8;
+    } else {                         // 4:2:0
+        c_blocks_x = width / 16;
+        c_blocks_y = height / 16;
+    }
     int num_c_blocks = c_blocks_x * c_blocks_y;
 
     // ------------------------------------------------------------------
@@ -140,10 +164,12 @@ int main(int argc, char** argv) {
     uint8_t *d_cb_ds, *d_cr_ds;
     int16_t *d_y_zigzag, *d_cb_zigzag, *d_cr_zigzag;
 
+    // For 4:4:4, chroma planes are same size as luma (no downsampling)
+    int chroma_full_size = (sampling_mode == 2) ? width * height : width * height;
     CHECK(cudaMalloc(&d_bgr, width * height * 3));
     CHECK(cudaMalloc(&d_y, width * height));
-    CHECK(cudaMalloc(&d_cb, width * height));
-    CHECK(cudaMalloc(&d_cr, width * height));
+    CHECK(cudaMalloc(&d_cb, chroma_full_size));
+    CHECK(cudaMalloc(&d_cr, chroma_full_size));
     CHECK(cudaMalloc(&d_cb_ds, num_c_blocks * 64));
     CHECK(cudaMalloc(&d_cr_ds, num_c_blocks * 64));
     CHECK(cudaMalloc(&d_y_zigzag, num_y_blocks * 64 * sizeof(int16_t)));
@@ -173,12 +199,19 @@ int main(int argc, char** argv) {
     });
 
     // ------------------------------------------------------------------
-    // 4. Chroma downsampling 4:2:0
+    // 4. Chroma downsampling
     // ------------------------------------------------------------------
     dim3 block_ds(16, 16);
-    dim3 grid_ds((width/2 + 15) / 16, (height/2 + 15) / 16);
+    dim3 grid_ds;
+    if (sampling_mode == 2) {        // 4:4:4
+        grid_ds = dim3((width + 15) / 16, (height + 15) / 16);
+    } else if (sampling_mode == 1) { // 4:2:2
+        grid_ds = dim3((width/2 + 15) / 16, (height + 15) / 16);
+    } else {                         // 4:2:0
+        grid_ds = dim3((width/2 + 15) / 16, (height/2 + 15) / 16);
+    }
     time_gpu("Chroma downsample", [&]() {
-        chroma_downsample_kernel<<<grid_ds, block_ds>>>(d_cb, d_cr, d_cb_ds, d_cr_ds, width, height);
+        chroma_downsample_kernel<<<grid_ds, block_ds>>>(d_cb, d_cr, d_cb_ds, d_cr_ds, width, height, sampling_mode);
         CHECK(cudaGetLastError());
     });
 
@@ -194,13 +227,22 @@ int main(int argc, char** argv) {
         CHECK(cudaGetLastError());
     });
 
+    int c_dct_w, c_dct_h;
+    if (sampling_mode == 2) {        // 4:4:4
+        c_dct_w = width; c_dct_h = height;
+    } else if (sampling_mode == 1) { // 4:2:2
+        c_dct_w = width / 2; c_dct_h = height;
+    } else {                         // 4:2:0
+        c_dct_w = width / 2; c_dct_h = height / 2;
+    }
+
     time_gpu("DCT+Quant+ZigZag (Cb)", [&]() {
-        dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cb_ds, d_cb_zigzag, width/2, height/2, d_chroma_quant);
+        dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cb_ds, d_cb_zigzag, c_dct_w, c_dct_h, d_chroma_quant);
         CHECK(cudaGetLastError());
     });
 
     time_gpu("DCT+Quant+ZigZag (Cr)", [&]() {
-        dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cr_ds, d_cr_zigzag, width/2, height/2, d_chroma_quant);
+        dct_quant_zigzag_kernel<<<grid_c, block_dct>>>(d_cr_ds, d_cr_zigzag, c_dct_w, c_dct_h, d_chroma_quant);
         CHECK(cudaGetLastError());
     });
 
@@ -208,7 +250,7 @@ int main(int argc, char** argv) {
     // 5.5 Compute DC differences in-place (serial per component)
     // ------------------------------------------------------------------
     time_gpu("DC differences", [&]() {
-        compute_dc_diffs_kernel_y<<<1, 1>>>(d_y_zigzag, mcus_x, mcus_y);
+        compute_dc_diffs_kernel_y<<<1, 1>>>(d_y_zigzag, mcus_x, mcus_y, y_blocks_per_mcu);
         compute_dc_diffs_kernel_c<<<1, 1>>>(d_cb_zigzag, mcus_x, mcus_y);
         compute_dc_diffs_kernel_c<<<1, 1>>>(d_cr_zigzag, mcus_x, mcus_y);
         CHECK(cudaGetLastError());
@@ -237,7 +279,8 @@ int main(int argc, char** argv) {
         huffman_encode_mcu_kernel<<<grid_huff, block_huff>>>(
             d_y_zigzag, d_cb_zigzag, d_cr_zigzag,
             mcus_x, mcus_y,
-            d_mcu_outputs, d_mcu_sizes);
+            d_mcu_outputs, d_mcu_sizes,
+            y_blocks_per_mcu);
         CHECK(cudaGetLastError());
     });
 
@@ -306,7 +349,8 @@ int main(int argc, char** argv) {
     time_cpu("File write", [&]() {
         if (!write_jpeg_file(output_path, orig_width, orig_height,
                              h_stuffed.data(), h_stuffed.size(),
-                             luma_quant_zz, chroma_quant_zz)) {
+                             luma_quant_zz, chroma_quant_zz,
+                             sampling_mode)) {
             fprintf(stderr, "Failed to write JPEG\n");
             exit(1);
         }

@@ -180,7 +180,8 @@ __global__ void huffman_encode_mcu_kernel(
     const int16_t* cr_coeffs,    // [num_c_blocks][64]
     int mcus_x, int mcus_y,
     uint8_t* mcu_outputs,        // [num_mcus][MAX_MCU_OUTPUT_BYTES]
-    int* mcu_sizes               // [num_mcus]
+    int* mcu_sizes,              // [num_mcus]
+    int y_blocks_per_mcu
 ) {
     int mcu_x = blockIdx.x;
     int mcu_y = blockIdx.y;
@@ -199,15 +200,23 @@ __global__ void huffman_encode_mcu_kernel(
     int byte_pos = 0;
     int bit_pos = 0;
 
-    int y_blocks_per_row = mcus_x * 2;
+    int y_blocks_per_row = mcus_x * ((y_blocks_per_mcu == 1) ? 1 : 2);
     int c_blocks_per_row = mcus_x;
 
-    // ---- Process 4 Y blocks ----
-    // DC values are already differenced in-place, so last_dc is always 0 per block
-    for (int yb = 0; yb < 4; yb++) {
+    // ---- Process Y blocks ----
+    for (int yb = 0; yb < y_blocks_per_mcu; yb++) {
         int last_dc_y = 0;
-        int bx = mcu_x * 2 + (yb & 1);
-        int by = mcu_y * 2 + (yb >> 1);
+        int bx, by;
+        if (y_blocks_per_mcu == 1) {         // 4:4:4
+            bx = mcu_x;
+            by = mcu_y;
+        } else if (y_blocks_per_mcu == 2) {  // 4:2:2
+            bx = mcu_x * 2 + yb;
+            by = mcu_y;
+        } else {                             // 4:2:0
+            bx = mcu_x * 2 + (yb & 1);
+            by = mcu_y * 2 + (yb >> 1);
+        }
         int block_idx = by * y_blocks_per_row + bx;
         const int16_t* coeff = y_coeffs + block_idx * 64;
         encode_block_device(coeff, s_bits, byte_pos, bit_pos,

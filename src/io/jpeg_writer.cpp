@@ -66,7 +66,8 @@ bool write_jpeg_file(const std::string& filepath,
                      int width, int height,
                      const uint8_t* bitstream, int bitstream_len,
                      const uint8_t* luma_quant,
-                     const uint8_t* chroma_quant) {
+                     const uint8_t* chroma_quant,
+                     int sampling_mode) {
     std::ofstream f(filepath, std::ios::binary);
     if (!f.is_open()) {
         std::cerr << "Failed to open output file: " << filepath << std::endl;
@@ -98,8 +99,9 @@ bool write_jpeg_file(const std::string& filepath,
     write_word(f, height);
     write_word(f, width);
     f.put(3);                  // 3 components
-    // Y: id=1, sampling=2x2, quant=0
-    f.put(0x01); f.put(0x22); f.put(0x00);
+    // Y: dynamic sampling factor based on mode
+    uint8_t y_sampling = (sampling_mode == 2) ? 0x11 : (sampling_mode == 1) ? 0x21 : 0x22;
+    f.put(0x01); f.put(y_sampling); f.put(0x00);
     // Cb: id=2, sampling=1x1, quant=1
     f.put(0x02); f.put(0x11); f.put(0x01);
     // Cr: id=3, sampling=1x1, quant=1

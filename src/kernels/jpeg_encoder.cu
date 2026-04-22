@@ -37,25 +37,40 @@ __global__ void rgb_to_ycbcr_kernel(const uint8_t* bgr, uint8_t* y, uint8_t* cb,
     cr[idx] = clamp_u8(0.5f * R - 0.418688f * G - 0.081312f * B + 128.0f);
 }
 
-// 4:2:0 chroma downsampling: average 2x2 block
+// Chroma downsampling: mode 0=4:2:0, 1=4:2:2, 2=4:4:4
 __global__ void chroma_downsample_kernel(const uint8_t* cb_full, const uint8_t* cr_full,
                                           uint8_t* cb_ds, uint8_t* cr_ds,
-                                          int full_w, int full_h) {
+                                          int full_w, int full_h, int mode) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
-    int half_w = full_w / 2;
-    int half_h = full_h / 2;
-    if (x >= half_w || y >= half_h) return;
 
-    int src_x = x * 2;
-    int src_y = y * 2;
-    int src_idx = src_y * full_w + src_x;
-    int dst_idx = y * half_w + x;
-
-    cb_ds[dst_idx] = (cb_full[src_idx] + cb_full[src_idx + 1] +
-                      cb_full[src_idx + full_w] + cb_full[src_idx + full_w + 1]) / 4;
-    cr_ds[dst_idx] = (cr_full[src_idx] + cr_full[src_idx + 1] +
-                      cr_full[src_idx + full_w] + cr_full[src_idx + full_w + 1]) / 4;
+    if (mode == 2) { // 4:4:4 - direct copy
+        if (x >= full_w || y >= full_h) return;
+        int idx = y * full_w + x;
+        cb_ds[idx] = cb_full[idx];
+        cr_ds[idx] = cr_full[idx];
+    } else if (mode == 1) { // 4:2:2 - horizontal 2:1 average
+        int half_w = full_w / 2;
+        int half_h = full_h;
+        if (x >= half_w || y >= half_h) return;
+        int src_x = x * 2;
+        int src_idx = y * full_w + src_x;
+        int dst_idx = y * half_w + x;
+        cb_ds[dst_idx] = (cb_full[src_idx] + cb_full[src_idx + 1]) / 2;
+        cr_ds[dst_idx] = (cr_full[src_idx] + cr_full[src_idx + 1]) / 2;
+    } else { // 4:2:0 - 2x2 average
+        int half_w = full_w / 2;
+        int half_h = full_h / 2;
+        if (x >= half_w || y >= half_h) return;
+        int src_x = x * 2;
+        int src_y = y * 2;
+        int src_idx = src_y * full_w + src_x;
+        int dst_idx = y * half_w + x;
+        cb_ds[dst_idx] = (cb_full[src_idx] + cb_full[src_idx + 1] +
+                          cb_full[src_idx + full_w] + cb_full[src_idx + full_w + 1]) / 4;
+        cr_ds[dst_idx] = (cr_full[src_idx] + cr_full[src_idx + 1] +
+                          cr_full[src_idx + full_w] + cr_full[src_idx + full_w + 1]) / 4;
+    }
 }
 
 // AAN DCT vector operation (8 elements)
@@ -135,10 +150,6 @@ __global__ void dct_quant_zigzag_kernel(const uint8_t* plane, int16_t* out_zigza
     cg::sync(cta);
 
     // Quantization + ZigZag output
-    // Each thread writes one quantized coefficient to output
-    // We need to write in zigzag order
-    // Thread (tx, ty) corresponds to spatial position (tx, ty) in the 8x8 block
-    // Its zigzag index is h_zigzag[ty * 8 + tx]
     float dct_val = s_mem[ty * 8 + tx];
     int zigzag_idx = c_zigzag[ty * 8 + tx];
     uint8_t q = quant_table[zigzag_idx];
@@ -151,17 +162,26 @@ __global__ void dct_quant_zigzag_kernel(const uint8_t* plane, int16_t* out_zigza
 }
 
 // Compute DC differences in-place following MCU scan order
-// Y: 4 blocks per MCU (2x2), scanned left-to-right, top-to-bottom within MCU,
+// Y: variable blocks per MCU, scanned left-to-right, top-to-bottom within MCU,
 //    MCUs scanned left-to-right, top-to-bottom
-__global__ void compute_dc_diffs_kernel_y(int16_t* coeffs, int mcus_x, int mcus_y) {
+__global__ void compute_dc_diffs_kernel_y(int16_t* coeffs, int mcus_x, int mcus_y, int y_blocks_per_mcu) {
     int16_t last_dc = 0;
-    int y_blocks_x = mcus_x * 2;
+    int y_blocks_per_row = mcus_x * ((y_blocks_per_mcu == 1) ? 1 : 2);
     for (int mcu_y = 0; mcu_y < mcus_y; mcu_y++) {
         for (int mcu_x = 0; mcu_x < mcus_x; mcu_x++) {
-            for (int yb = 0; yb < 4; yb++) {
-                int bx = mcu_x * 2 + (yb & 1);
-                int by = mcu_y * 2 + (yb >> 1);
-                int block_idx = by * y_blocks_x + bx;
+            for (int yb = 0; yb < y_blocks_per_mcu; yb++) {
+                int bx, by;
+                if (y_blocks_per_mcu == 1) {         // 4:4:4
+                    bx = mcu_x;
+                    by = mcu_y;
+                } else if (y_blocks_per_mcu == 2) {  // 4:2:2
+                    bx = mcu_x * 2 + yb;
+                    by = mcu_y;
+                } else {                             // 4:2:0
+                    bx = mcu_x * 2 + (yb & 1);
+                    by = mcu_y * 2 + (yb >> 1);
+                }
+                int block_idx = by * y_blocks_per_row + bx;
                 int16_t dc = coeffs[block_idx * 64];
                 coeffs[block_idx * 64] = dc - last_dc;
                 last_dc = dc;

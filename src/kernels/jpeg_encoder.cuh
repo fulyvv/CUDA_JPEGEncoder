@@ -63,9 +63,10 @@ static const uint8_t h_zigzag[64] = {
 __global__ void rgb_to_ycbcr_kernel(const uint8_t* bgr, uint8_t* y, uint8_t* cb, uint8_t* cr,
                                      int width, int height);
 
+// mode: 0=4:2:0, 1=4:2:2, 2=4:4:4
 __global__ void chroma_downsample_kernel(const uint8_t* cb_full, const uint8_t* cr_full,
                                           uint8_t* cb_ds, uint8_t* cr_ds,
-                                          int full_w, int full_h);
+                                          int full_w, int full_h, int mode);
 
 // Combined DCT + Quantization + ZigZag kernel
 // Input: uint8_t plane (with level shift -128 applied inside kernel)
@@ -75,7 +76,8 @@ __global__ void dct_quant_zigzag_kernel(const uint8_t* plane, int16_t* out_zigza
                                         const uint8_t* quant_table);
 
 // Compute DC differences in-place following MCU scan order
-__global__ void compute_dc_diffs_kernel_y(int16_t* coeffs, int mcus_x, int mcus_y);
+// y_blocks_per_mcu: 4 for 4:2:0, 2 for 4:2:2, 1 for 4:4:4
+__global__ void compute_dc_diffs_kernel_y(int16_t* coeffs, int mcus_x, int mcus_y, int y_blocks_per_mcu);
 __global__ void compute_dc_diffs_kernel_c(int16_t* coeffs, int mcus_x, int mcus_y);
 
 // Device function for writing bits (declared in huffman_gpu.cu but usable here if needed)

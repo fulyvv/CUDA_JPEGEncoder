@@ -20,13 +20,15 @@ void init_huffman_tables();
 // Each CUDA block processes one MCU
 // Input: zigzag_coeffs arranged as [num_mcus][6][64] (6 blocks per MCU: Y0,Y1,Y2,Y3,Cb,Cr)
 // Output: per-MCU byte buffers + sizes
+// y_blocks_per_mcu: 4 for 4:2:0, 2 for 4:2:2, 1 for 4:4:4
 __global__ void huffman_encode_mcu_kernel(
     const int16_t* y_coeffs,     // [num_y_blocks][64]
     const int16_t* cb_coeffs,    // [num_c_blocks][64]
     const int16_t* cr_coeffs,    // [num_c_blocks][64]
     int mcus_x, int mcus_y,
     uint8_t* mcu_outputs,        // [num_mcus][MAX_MCU_OUTPUT_BYTES]
-    int* mcu_sizes               // [num_mcus]
+    int* mcu_sizes,              // [num_mcus]
+    int y_blocks_per_mcu
 );
 
 // GPU compact kernel: move per-MCU data to continuous buffer using offsets
