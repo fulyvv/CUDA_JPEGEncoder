@@ -143,6 +143,9 @@ int main(int argc, char** argv) {
     int width = bmp.width;
     int height = bmp.height;
 
+    // Pin host BGR memory for faster H->D memcpy
+    CHECK(cudaHostRegister(bmp.bgr_data.data(), width * height * 3, cudaHostRegisterDefault));
+
     int mcus_x = width / mcu_w;
     int mcus_y = height / mcu_h;
     int num_mcus = mcus_x * mcus_y;
@@ -328,8 +331,9 @@ int main(int argc, char** argv) {
     CHECK(cudaMalloc(&d_mcu_byte_offsets, num_mcus * sizeof(int)));
 
     // --- GPU byte compaction + small D->H ---
-    std::vector<uint8_t> h_compacted;
-    std::vector<int> h_mcu_sizes;
+    uint8_t* h_compacted_pinned = nullptr;
+    int* h_mcu_sizes_pinned = nullptr;
+    CHECK(cudaMallocHost(&h_mcu_sizes_pinned, num_mcus * sizeof(int)));
     int total_bits = 0;
 
     time_gpu("GPU byte compaction + D->H", [&]() {
@@ -356,15 +360,14 @@ int main(int argc, char** argv) {
         CHECK(cudaGetLastError());
         cudaFree(d_mcu_byte_sizes);
 
-        // Copy compacted bytes + bit sizes to host (much smaller than 32MB)
-        h_compacted.resize(total_bytes);
-        h_mcu_sizes.resize(num_mcus);
-        CHECK(cudaMemcpy(h_compacted.data(), d_compacted, total_bytes, cudaMemcpyDeviceToHost));
-        CHECK(cudaMemcpy(h_mcu_sizes.data(), d_mcu_sizes, num_mcus * sizeof(int), cudaMemcpyDeviceToHost));
+        // Copy compacted bytes + bit sizes to pinned host memory
+        CHECK(cudaMallocHost(&h_compacted_pinned, total_bytes));
+        CHECK(cudaMemcpy(h_compacted_pinned, d_compacted, total_bytes, cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(h_mcu_sizes_pinned, d_mcu_sizes, num_mcus * sizeof(int), cudaMemcpyDeviceToHost));
         cudaFree(d_compacted);
 
         // Compute total bits
-        for (int i = 0; i < num_mcus; i++) total_bits += h_mcu_sizes[i];
+        for (int i = 0; i < num_mcus; i++) total_bits += h_mcu_sizes_pinned[i];
     });
 
     printf("Total entropy coded bits: %d (%.1f KB)\n", total_bits, total_bits / 8.0 / 1024.0);
@@ -376,8 +379,8 @@ int main(int argc, char** argv) {
         int compacted_offset = 0;
         int dst_byte = 0, dst_bit = 7;
         for (int mcu = 0; mcu < num_mcus; mcu++) {
-            int bits = h_mcu_sizes[mcu];
-            const uint8_t* src = h_compacted.data() + compacted_offset;
+            int bits = h_mcu_sizes_pinned[mcu];
+            const uint8_t* src = h_compacted_pinned + compacted_offset;
             int src_byte = 0, src_bit = 7;
             for (int b = 0; b < bits; b++) {
                 int bit = (src[src_byte] >> src_bit) & 1;
@@ -441,6 +444,9 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------
     // Cleanup
     // ------------------------------------------------------------------
+    cudaFreeHost(h_mcu_sizes_pinned);
+    cudaFreeHost(h_compacted_pinned);
+    cudaHostUnregister(bmp.bgr_data.data());
     cudaFree(d_bgr); cudaFree(d_y); cudaFree(d_cb); cudaFree(d_cr);
     cudaFree(d_cb_ds); cudaFree(d_cr_ds);
     cudaFree(d_y_zigzag); cudaFree(d_cb_zigzag); cudaFree(d_cr_zigzag);
