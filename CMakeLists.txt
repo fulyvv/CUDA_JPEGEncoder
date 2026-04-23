@@ -34,6 +34,23 @@ set_target_properties(jpeg_encoder PROPERTIES
 )
 
 # ------------------------------------------------------------------
+# Benchmark executable (30-run in-process)
+# ------------------------------------------------------------------
+add_executable(benchmark
+    src/main_benchmark.cu
+    src/kernels/jpeg_encoder.cu
+    src/kernels/huffman_gpu.cu
+    src/io/bmp_reader.cpp
+    src/io/jpeg_writer.cpp
+)
+target_include_directories(benchmark PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+set_target_properties(benchmark PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+)
+
+# ------------------------------------------------------------------
 # Unit tests
 # ------------------------------------------------------------------
 add_executable(test_colorconv
