@@ -95,10 +95,12 @@ int main(int argc, char** argv) {
     // 1. Read BMP
     // ------------------------------------------------------------------
     BMPImage bmp;
-    if (!read_bmp(input_path, bmp)) {
-        fprintf(stderr, "Failed to read BMP\n");
-        return 1;
-    }
+    time_cpu("Read BMP", [&]() {
+        if (!read_bmp(input_path, bmp)) {
+            fprintf(stderr, "Failed to read BMP\n");
+            exit(1);
+        }
+    });
     int orig_width = bmp.width;
     int orig_height = bmp.height;
     printf("Input: %dx%d BMP\n", orig_width, orig_height);
@@ -143,9 +145,6 @@ int main(int argc, char** argv) {
     int width = bmp.width;
     int height = bmp.height;
 
-    // Pin host BGR memory for faster H->D memcpy
-    CHECK(cudaHostRegister(bmp.bgr_data.data(), width * height * 3, cudaHostRegisterDefault));
-
     int mcus_x = width / mcu_w;
     int mcus_y = height / mcu_h;
     int num_mcus = mcus_x * mcus_y;
@@ -176,23 +175,25 @@ int main(int argc, char** argv) {
 
     // For 4:4:4, chroma planes are same size as luma (no downsampling)
     int chroma_full_size = (sampling_mode == 2) ? width * height : width * height;
-    CHECK(cudaMalloc(&d_bgr, width * height * 3));
-    CHECK(cudaMalloc(&d_y, width * height));
-    CHECK(cudaMalloc(&d_cb, chroma_full_size));
-    CHECK(cudaMalloc(&d_cr, chroma_full_size));
-    CHECK(cudaMalloc(&d_cb_ds, num_c_blocks * 64));
-    CHECK(cudaMalloc(&d_cr_ds, num_c_blocks * 64));
-    CHECK(cudaMalloc(&d_y_zigzag, num_y_blocks * 64 * sizeof(int16_t)));
-    CHECK(cudaMalloc(&d_cb_zigzag, num_c_blocks * 64 * sizeof(int16_t)));
-    CHECK(cudaMalloc(&d_cr_zigzag, num_c_blocks * 64 * sizeof(int16_t)));
+    uint8_t* d_luma_quant = nullptr;
+    uint8_t* d_chroma_quant = nullptr;
+    time_cpu("GPU memory allocation", [&]() {
+        CHECK(cudaMalloc(&d_bgr, width * height * 3));
+        CHECK(cudaMalloc(&d_y, width * height));
+        CHECK(cudaMalloc(&d_cb, chroma_full_size));
+        CHECK(cudaMalloc(&d_cr, chroma_full_size));
+        CHECK(cudaMalloc(&d_cb_ds, num_c_blocks * 64));
+        CHECK(cudaMalloc(&d_cr_ds, num_c_blocks * 64));
+        CHECK(cudaMalloc(&d_y_zigzag, num_y_blocks * 64 * sizeof(int16_t)));
+        CHECK(cudaMalloc(&d_cb_zigzag, num_c_blocks * 64 * sizeof(int16_t)));
+        CHECK(cudaMalloc(&d_cr_zigzag, num_c_blocks * 64 * sizeof(int16_t)));
 
-    // Quantization tables in device constant memory
-    uint8_t* d_luma_quant;
-    uint8_t* d_chroma_quant;
-    CHECK(cudaMalloc(&d_luma_quant, 64));
-    CHECK(cudaMalloc(&d_chroma_quant, 64));
-    CHECK(cudaMemcpy(d_luma_quant, luma_quant_zz, 64, cudaMemcpyHostToDevice));
-    CHECK(cudaMemcpy(d_chroma_quant, chroma_quant_zz, 64, cudaMemcpyHostToDevice));
+        // Quantization tables in device constant memory
+        CHECK(cudaMalloc(&d_luma_quant, 64));
+        CHECK(cudaMalloc(&d_chroma_quant, 64));
+        CHECK(cudaMemcpy(d_luma_quant, luma_quant_zz, 64, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(d_chroma_quant, chroma_quant_zz, 64, cudaMemcpyHostToDevice));
+    });
 
     // ------------------------------------------------------------------
     // 3. Copy BGR to GPU and convert to YCbCr
@@ -424,13 +425,14 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------
     // Cleanup
     // ------------------------------------------------------------------
-    cudaFreeHost(h_stuffed_pinned);
-    cudaHostUnregister(bmp.bgr_data.data());
-    cudaFree(d_bgr); cudaFree(d_y); cudaFree(d_cb); cudaFree(d_cr);
-    cudaFree(d_cb_ds); cudaFree(d_cr_ds);
-    cudaFree(d_y_zigzag); cudaFree(d_cb_zigzag); cudaFree(d_cr_zigzag);
-    cudaFree(d_luma_quant); cudaFree(d_chroma_quant);
-    cudaFree(d_mcu_outputs); cudaFree(d_mcu_sizes);
+    time_cpu("Cleanup (free memory)", [&]() {
+        cudaFreeHost(h_stuffed_pinned);
+        cudaFree(d_bgr); cudaFree(d_y); cudaFree(d_cb); cudaFree(d_cr);
+        cudaFree(d_cb_ds); cudaFree(d_cr_ds);
+        cudaFree(d_y_zigzag); cudaFree(d_cb_zigzag); cudaFree(d_cr_zigzag);
+        cudaFree(d_luma_quant); cudaFree(d_chroma_quant);
+        cudaFree(d_mcu_outputs); cudaFree(d_mcu_sizes);
+    });
 
     return 0;
 }
