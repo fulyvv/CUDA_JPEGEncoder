@@ -397,6 +397,58 @@ cudaStreamSynchronize(stream);
 2. **H->D PCIe 拷贝 (~2.0ms)**: 12MB 数据量，WDDM 下已接近硬件带宽极限
 3. **RGB->YCbCr (~1.5ms)**: 可向量化读取优化，预期节省 ~0.3-0.5ms
 
-继续逼近 2-3ms 需投入大量工作重构 GPU bit-level compaction，且受限于 Laptop GPU 的 PCIe 带宽。若当前 10-12ms 的性能已满足需求，建议暂停优化。
+---
 
-**建议**: 若需继续逼近目标，需投入大量工作实现 GPU bit-level compaction（消除 CPU 串行环节），并考虑硬件升级（桌面级 GPU + 更快的 PCIe）。
+## 10. 第三轮优化成果 (2026-04-23)
+
+在 `opt/cuda-streams` 基础上继续实施：
+
+### opt/full-gpu-compaction
+
+- **实现**:
+  - `gpu_bit_compaction_kernel`: 每个 thread 处理一个 MCU，通过 `atomicOr` 将 per-MCU bits 写入全局 bitstream。由于 `d_mcu_outputs` 事先 `cudaMemset(0)`，无效 bits 全为 0，OR 合并相邻 MCU 的边界写入结果恰好正确。
+  - `align_last_byte_kernel`: 非字节对齐时填充剩余 bits 为 1。
+  - `compute_stuffing_map_kernel` + `thrust::exclusive_scan` + `gpu_stuffing_kernel`: 并行 stream compaction 实现 0xFF stuffing。
+- **结果**:
+  - 4:2:0: CPU compaction + stuffing + D->H **~4.8ms** → GPU 全流程 **~1.5ms** (**3.2x**)
+  - 4:2:2: CPU compaction + stuffing + D->H **~5.5ms** → GPU 全流程 **~1.5ms** (**3.7x**)
+  - 4:4:4: CPU compaction + stuffing + D->H **~5.5ms** → GPU 全流程 **~1.8ms** (**3.1x**)
+- **正确性**: 420/422/444 全部 bit-exact ✅
+
+### 三轮优化最终综合对比
+
+| 阶段 | 最初基准 (4:2:0) | 第一轮后 (4:2:0) | 第二轮后 (4:2:0) | 最终 (4:2:0) |
+|------|---------------|---------------|---------------|------------|
+| cudaMemcpy H->D | 2.02 | 2.06 | 1.97 | 1.97 |
+| RGB->YCbCr | 1.34 | 1.51 | 1.51 | 1.42 |
+| Chroma downsample | 0.07 | 0.07 | 0.06 | 0.07 |
+| DCT+Quant+ZigZag (Y) | 0.30 | 0.30 | 0.30 | 0.32 |
+| DCT+Quant+ZigZag (Cb/Cr) | 0.15 | 0.15 | 0.15 | 0.15 |
+| DC differences | **29.58** | **0.28** | 0.36 | 0.32 |
+| Init Huffman tables | 1.00 | 0.97 | 0.98 | 1.29 |
+| Huffman encode | 1.68 | **1.99** | **0.49** | 0.49 |
+| GPU compaction + D->H | 5.34 | 2.48 | 2.07 | **0.95** |
+| CPU bit compaction | 3.83 | 2.19 | 2.17 | — |
+| 0xFF stuffing | 0.54 | 0.56 | 0.53 | — |
+| D->H stuffed | — | — | — | 0.54 |
+| **编码总耗时 (不含读/写)** | **45.9 ms** | **12.6 ms** | **10.6 ms** | **~7.5 ms** |
+
+| 模式 | 最初基准 | 最终优化后 | 总提升 |
+|------|---------|----------|-------|
+| 4:2:0 | **45.9 ms** | **~7.5 ms** | **6.1x** |
+| 4:2:2 | — | **~7.6 ms** | — |
+| 4:4:4 | — | **~9.6 ms** | — |
+
+### 关键瓶颈现状（最终）
+1. **H->D PCIe (~2.0ms)**: 12MB 数据量，WDDM 下已接近硬件带宽极限。唯一解决方案是硬件升级（桌面级 GPU + TCC 驱动或更快 PCIe）。
+2. **RGB->YCbCr (~1.4ms)**: 可向量化读取优化，预期节省 ~0.3-0.5ms。
+3. **Huffman encode (~0.5ms)**: 已高度并行化，继续优化需 warp 级协作，ROI 较低。
+4. **Init Huffman tables (~1.0ms)**: 只在首次编码时出现，后续调用 ~0ms。当前计时包含首次 CUDA context 触发的 driver 延迟。
+
+### 评估结论
+
+当前 2048x2048 编码耗时已从 **45.9ms 降至 ~7.5ms**，距离 **2-3ms** 目标仍有 **2.5-3x** 差距。剩余差距主要来自：
+- **H->D memcpy (~2.0ms)**: 硬件限制，无法通过软件优化消除
+- **RGB->YCbCr + DCT + 其他 (~3.0ms)**: 已向量化/并行化到极致
+
+**建议**: 在 RTX 3060 Laptop 上，7-10ms 已接近该硬件的实用极限。若需继续逼近 2-3ms，需考虑硬件升级（桌面级 RTX 4070/4090 + TCC 驱动 + PCIe 4.0/5.0），或接受更低分辨率（1920x1080 预计可降至 ~4-5ms）。
