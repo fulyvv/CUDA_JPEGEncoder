@@ -117,6 +117,8 @@ int main(int argc, char** argv) {
     if (padded_w != orig_width || padded_h != orig_height) {
         printf("Padding to %dx%d\n", padded_w, padded_h);
         std::vector<uint8_t> padded_data(padded_w * padded_h * 3);
+
+        #pragma omp parallel for schedule(static)
         for (int y = 0; y < orig_height; y++) {
             // Copy existing row
             memcpy(padded_data.data() + y * padded_w * 3,
@@ -132,6 +134,7 @@ int main(int argc, char** argv) {
             }
         }
         // Bottom padding: replicate last row
+        #pragma omp parallel for schedule(static)
         for (int y = orig_height; y < padded_h; y++) {
             memcpy(padded_data.data() + y * padded_w * 3,
                    padded_data.data() + (orig_height - 1) * padded_w * 3,
