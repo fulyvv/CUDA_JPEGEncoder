@@ -176,7 +176,7 @@ __device__ void encode_block_device(const int16_t* coeffs,
 }
 
 // ------------------------------------------------------------------
-// GPU Huffman Encode Kernel (per MCU)
+// GPU Huffman Encode Kernel (many MCUs per block)
 // ------------------------------------------------------------------
 __global__ void huffman_encode_mcu_kernel(
     const int16_t* y_coeffs,     // [num_y_blocks][64]
@@ -187,71 +187,61 @@ __global__ void huffman_encode_mcu_kernel(
     int* mcu_sizes,              // [num_mcus]
     int y_blocks_per_mcu
 ) {
-    int mcu_x = blockIdx.x;
-    int mcu_y = blockIdx.y;
-    if (mcu_x >= mcus_x || mcu_y >= mcus_y) return;
-
-    // Only thread 0 in this block does the work (serial per MCU)
-    if (threadIdx.x != 0) return;
-
-    int mcu_idx = mcu_y * mcus_x + mcu_x;
-
-    __shared__ uint8_t s_bits[1024];      // bit buffer before alignment/stuffing
-
-    // Clear bit buffer
-    for (int i = 0; i < 1024; i++) s_bits[i] = 0;
-
-    int byte_pos = 0;
-    int bit_pos = 0;
+    int num_mcus = mcus_x * mcus_y;
+    int mcu_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
 
     int y_blocks_per_row = mcus_x * ((y_blocks_per_mcu == 1) ? 1 : 2);
     int c_blocks_per_row = mcus_x;
 
-    // ---- Process Y blocks ----
-    for (int yb = 0; yb < y_blocks_per_mcu; yb++) {
-        int last_dc_y = 0;
-        int bx, by;
-        if (y_blocks_per_mcu == 1) {         // 4:4:4
-            bx = mcu_x;
-            by = mcu_y;
-        } else if (y_blocks_per_mcu == 2) {  // 4:2:2
-            bx = mcu_x * 2 + yb;
-            by = mcu_y;
-        } else {                             // 4:2:0
-            bx = mcu_x * 2 + (yb & 1);
-            by = mcu_y * 2 + (yb >> 1);
+    for (; mcu_idx < num_mcus; mcu_idx += stride) {
+        int mcu_x = mcu_idx % mcus_x;
+        int mcu_y = mcu_idx / mcus_x;
+
+        uint8_t* out_ptr = mcu_outputs + mcu_idx * MAX_MCU_OUTPUT_BYTES;
+        int byte_pos = 0;
+        int bit_pos = 0;
+
+        // ---- Process Y blocks ----
+        for (int yb = 0; yb < y_blocks_per_mcu; yb++) {
+            int last_dc_y = 0;
+            int bx, by;
+            if (y_blocks_per_mcu == 1) {         // 4:4:4
+                bx = mcu_x;
+                by = mcu_y;
+            } else if (y_blocks_per_mcu == 2) {  // 4:2:2
+                bx = mcu_x * 2 + yb;
+                by = mcu_y;
+            } else {                             // 4:2:0
+                bx = mcu_x * 2 + (yb & 1);
+                by = mcu_y * 2 + (yb >> 1);
+            }
+            int block_idx = by * y_blocks_per_row + bx;
+            const int16_t* coeff = y_coeffs + block_idx * 64;
+            encode_block_device(coeff, out_ptr, byte_pos, bit_pos,
+                                d_dc_luma, d_ac_luma, last_dc_y);
         }
-        int block_idx = by * y_blocks_per_row + bx;
-        const int16_t* coeff = y_coeffs + block_idx * 64;
-        encode_block_device(coeff, s_bits, byte_pos, bit_pos,
-                            d_dc_luma, d_ac_luma, last_dc_y);
-    }
 
-    // ---- Process Cb ----
-    {
-        int last_dc_cb = 0;
-        int block_idx = mcu_y * c_blocks_per_row + mcu_x;
-        const int16_t* coeff = cb_coeffs + block_idx * 64;
-        encode_block_device(coeff, s_bits, byte_pos, bit_pos,
-                            d_dc_chroma, d_ac_chroma, last_dc_cb);
-    }
+        // ---- Process Cb ----
+        {
+            int last_dc_cb = 0;
+            int block_idx = mcu_y * c_blocks_per_row + mcu_x;
+            const int16_t* coeff = cb_coeffs + block_idx * 64;
+            encode_block_device(coeff, out_ptr, byte_pos, bit_pos,
+                                d_dc_chroma, d_ac_chroma, last_dc_cb);
+        }
 
-    // ---- Process Cr ----
-    {
-        int last_dc_cr = 0;
-        int block_idx = mcu_y * c_blocks_per_row + mcu_x;
-        const int16_t* coeff = cr_coeffs + block_idx * 64;
-        encode_block_device(coeff, s_bits, byte_pos, bit_pos,
-                            d_dc_chroma, d_ac_chroma, last_dc_cr);
-    }
+        // ---- Process Cr ----
+        {
+            int last_dc_cr = 0;
+            int block_idx = mcu_y * c_blocks_per_row + mcu_x;
+            const int16_t* coeff = cr_coeffs + block_idx * 64;
+            encode_block_device(coeff, out_ptr, byte_pos, bit_pos,
+                                d_dc_chroma, d_ac_chroma, last_dc_cr);
+        }
 
-    // Copy raw bits to global memory (no byte alignment, no stuffing here)
-    uint8_t* out_ptr = mcu_outputs + mcu_idx * MAX_MCU_OUTPUT_BYTES;
-    int num_bytes = byte_pos + (bit_pos > 0 ? 1 : 0);
-    for (int i = 0; i < num_bytes; i++) {
-        out_ptr[i] = s_bits[i];
+        mcu_sizes[mcu_idx] = byte_pos * 8 + bit_pos;  // total bits
     }
-    mcu_sizes[mcu_idx] = byte_pos * 8 + bit_pos;  // total bits
 }
 
 // ------------------------------------------------------------------

@@ -309,8 +309,8 @@ int main(int argc, char** argv) {
     CHECK(cudaMemset(d_mcu_outputs, 0, num_mcus * MAX_MCU_OUTPUT_BYTES));
     CHECK(cudaMemset(d_mcu_sizes, 0, num_mcus * sizeof(int)));
 
-    dim3 grid_huff(mcus_x, mcus_y);
-    dim3 block_huff(1, 1);
+    dim3 grid_huff((num_mcus + 255) / 256);
+    dim3 block_huff(256);
     time_gpu("Huffman encode", [&]() {
         huffman_encode_mcu_kernel<<<grid_huff, block_huff>>>(
             d_y_zigzag, d_cb_zigzag, d_cr_zigzag,
