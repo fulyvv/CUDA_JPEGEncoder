@@ -42,4 +42,42 @@ __global__ void compact_mcu_kernel(
     uint8_t* out_buffer
 );
 
+// ------------------------------------------------------------------
+// GPU bit-level compaction + 0xFF stuffing kernels
+// ------------------------------------------------------------------
+
+// Write bits from per-MCU buffers into a continuous global bitstream using atomicOr.
+// bit_offsets is the exclusive prefix sum of mcu_sizes (in BITS).
+// out_bitstream must be zero-initialized.
+__global__ void gpu_bit_compaction_kernel(
+    const uint8_t* mcu_outputs,
+    const int* mcu_sizes,
+    const int* bit_offsets,
+    int num_mcus,
+    uint8_t* out_bitstream
+);
+
+// Fill remaining bits of the last byte with 1s if total_bits is not byte-aligned.
+__global__ void align_last_byte_kernel(
+    uint8_t* bitstream,
+    int total_bits
+);
+
+// Mark bytes that need 0xFF stuffing: needs_stuff[i] = (bitstream[i] == 0xFF)
+__global__ void compute_stuffing_map_kernel(
+    const uint8_t* bitstream,
+    int num_bytes,
+    int* needs_stuff
+);
+
+// Write stuffed bytes: copy each byte and insert 0x00 after 0xFF.
+// stuffed_offsets must be exclusive prefix sum of needs_stuff.
+__global__ void gpu_stuffing_kernel(
+    const uint8_t* bitstream,
+    const int* needs_stuff,
+    const int* stuffed_offsets,
+    int num_bytes,
+    uint8_t* out_stuffed
+);
+
 #endif

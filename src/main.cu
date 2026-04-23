@@ -324,110 +324,90 @@ int main(int argc, char** argv) {
     });
 
     // ------------------------------------------------------------------
-    // 8. GPU byte compaction + CPU bit compaction + 0xFF stuffing
+    // 8. GPU bit compaction + GPU 0xFF stuffing + D->H
     // ------------------------------------------------------------------
-    std::vector<uint8_t> h_stuffed;
-    int* d_mcu_byte_offsets;
-    CHECK(cudaMalloc(&d_mcu_byte_offsets, num_mcus * sizeof(int)));
-
-    // --- GPU byte compaction + small D->H ---
-    uint8_t* h_compacted_pinned = nullptr;
-    int* h_mcu_sizes_pinned = nullptr;
-    CHECK(cudaMallocHost(&h_mcu_sizes_pinned, num_mcus * sizeof(int)));
-    int total_bits = 0;
-
-    time_gpu("GPU byte compaction + D->H", [&]() {
-        // Compute byte sizes: used_bytes = (bits + 7) / 8
-        int* d_mcu_byte_sizes;
-        CHECK(cudaMalloc(&d_mcu_byte_sizes, num_mcus * sizeof(int)));
-        dim3 block_bc(256);
-        dim3 grid_bc((num_mcus + 255) / 256);
-        compute_byte_sizes_kernel<<<grid_bc, block_bc>>>(d_mcu_sizes, d_mcu_byte_sizes, num_mcus);
-
-        // Compute byte offsets via exclusive scan
-        thrust::device_ptr<int> byte_sizes_ptr(d_mcu_byte_sizes);
-        thrust::device_ptr<int> byte_offsets_ptr(d_mcu_byte_offsets);
-        thrust::exclusive_scan(byte_sizes_ptr, byte_sizes_ptr + num_mcus, byte_offsets_ptr);
-
-        // Total compacted bytes
-        int total_bytes = thrust::reduce(byte_sizes_ptr, byte_sizes_ptr + num_mcus);
-
-        // Allocate compacted buffer and copy used bytes from each MCU
-        uint8_t* d_compacted;
-        CHECK(cudaMalloc(&d_compacted, total_bytes));
-        compact_mcu_kernel<<<grid_bc, block_bc>>>(
-            d_mcu_outputs, d_mcu_sizes, d_mcu_byte_offsets, num_mcus, d_compacted);
-        CHECK(cudaGetLastError());
-        cudaFree(d_mcu_byte_sizes);
-
-        // Copy compacted bytes + bit sizes to pinned host memory
-        CHECK(cudaMallocHost(&h_compacted_pinned, total_bytes));
-        CHECK(cudaMemcpy(h_compacted_pinned, d_compacted, total_bytes, cudaMemcpyDeviceToHost));
-        CHECK(cudaMemcpy(h_mcu_sizes_pinned, d_mcu_sizes, num_mcus * sizeof(int), cudaMemcpyDeviceToHost));
-        cudaFree(d_compacted);
-
-        // Compute total bits
-        for (int i = 0; i < num_mcus; i++) total_bits += h_mcu_sizes_pinned[i];
-    });
+    // Compute bit offsets (exclusive scan of bit sizes in BITS)
+    int* d_bit_offsets;
+    CHECK(cudaMalloc(&d_bit_offsets, num_mcus * sizeof(int)));
+    thrust::device_ptr<int> bit_sizes_ptr(d_mcu_sizes);
+    thrust::device_ptr<int> bit_offsets_ptr(d_bit_offsets);
+    thrust::exclusive_scan(bit_sizes_ptr, bit_sizes_ptr + num_mcus, bit_offsets_ptr);
+    int total_bits = thrust::reduce(bit_sizes_ptr, bit_sizes_ptr + num_mcus);
+    int num_full_bytes = (total_bits + 7) / 8;
 
     printf("Total entropy coded bits: %d (%.1f KB)\n", total_bits, total_bits / 8.0 / 1024.0);
 
-    // --- CPU bit-level compaction (optimized: no division per bit) ---
-    std::vector<uint8_t> h_bitstream((total_bits + 7) / 8, 0);
-    int global_bit_pos = 0;
-    time_cpu("CPU bit compaction", [&]() {
-        int compacted_offset = 0;
-        int dst_byte = 0, dst_bit = 7;
-        for (int mcu = 0; mcu < num_mcus; mcu++) {
-            int bits = h_mcu_sizes_pinned[mcu];
-            const uint8_t* src = h_compacted_pinned + compacted_offset;
-            int src_byte = 0, src_bit = 7;
-            for (int b = 0; b < bits; b++) {
-                int bit = (src[src_byte] >> src_bit) & 1;
-                h_bitstream[dst_byte] |= (bit << dst_bit);
-                src_bit--;
-                if (src_bit < 0) { src_bit = 7; src_byte++; }
-                dst_bit--;
-                if (dst_bit < 0) { dst_bit = 7; dst_byte++; }
-            }
-            compacted_offset += (bits + 7) / 8;
+    uint8_t* d_bitstream = nullptr;
+    uint8_t* d_stuffed = nullptr;
+    uint8_t* h_stuffed_pinned = nullptr;
+    int total_stuffed_bytes = 0;
+
+    time_gpu("GPU bit compaction + stuffing", [&]() {
+        dim3 block_bc(256);
+        dim3 grid_bc((num_mcus + 255) / 256);
+
+        // Allocate and zero bitstream buffer
+        CHECK(cudaMalloc(&d_bitstream, num_full_bytes));
+        CHECK(cudaMemset(d_bitstream, 0, num_full_bytes));
+
+        // GPU bit compaction: merge per-MCU bits into continuous bitstream
+        gpu_bit_compaction_kernel<<<grid_bc, block_bc>>>(
+            d_mcu_outputs, d_mcu_sizes, d_bit_offsets, num_mcus, d_bitstream);
+        CHECK(cudaGetLastError());
+
+        // Byte alignment: fill remaining bits with 1s
+        if (total_bits % 8 != 0) {
+            align_last_byte_kernel<<<1, 1>>>(d_bitstream, total_bits);
         }
-        global_bit_pos = dst_byte * 8 + (7 - dst_bit);
+
+        // 0xFF stuffing: compute map, scan, then write
+        int* d_needs_stuff;
+        int* d_stuffed_offsets;
+        CHECK(cudaMalloc(&d_needs_stuff, num_full_bytes * sizeof(int)));
+        CHECK(cudaMalloc(&d_stuffed_offsets, num_full_bytes * sizeof(int)));
+
+        dim3 block_stuff(256);
+        dim3 grid_stuff((num_full_bytes + 255) / 256);
+        compute_stuffing_map_kernel<<<grid_stuff, block_stuff>>>(
+            d_bitstream, num_full_bytes, d_needs_stuff);
+        CHECK(cudaGetLastError());
+
+        thrust::device_ptr<int> needs_ptr(d_needs_stuff);
+        thrust::device_ptr<int> stuffed_off_ptr(d_stuffed_offsets);
+        thrust::exclusive_scan(needs_ptr, needs_ptr + num_full_bytes, stuffed_off_ptr);
+        int num_stuffs = thrust::reduce(needs_ptr, needs_ptr + num_full_bytes);
+
+        total_stuffed_bytes = num_full_bytes + num_stuffs;
+        CHECK(cudaMalloc(&d_stuffed, total_stuffed_bytes));
+        gpu_stuffing_kernel<<<grid_stuff, block_stuff>>>(
+            d_bitstream, d_needs_stuff, d_stuffed_offsets, num_full_bytes, d_stuffed);
+        CHECK(cudaGetLastError());
+
+        cudaFree(d_needs_stuff);
+        cudaFree(d_stuffed_offsets);
     });
 
-    // Byte align: fill remaining bits with 1s
-    if (global_bit_pos % 8 != 0) {
-        int dst_byte = global_bit_pos / 8;
-        int remaining = 8 - (global_bit_pos % 8);
-        h_bitstream[dst_byte] |= (0xFF >> (8 - remaining));
-        global_bit_pos += remaining;
-    }
-
-    // 0xFF stuffing on CPU
-    time_cpu("0xFF stuffing", [&]() {
-        h_stuffed.clear();
-        h_stuffed.reserve(h_bitstream.size() + h_bitstream.size() / 256);
-        for (int i = 0; i < global_bit_pos / 8; i++) {
-            h_stuffed.push_back(h_bitstream[i]);
-            if (h_bitstream[i] == 0xFF) {
-                h_stuffed.push_back(0x00);
-            }
-        }
+    // D->H: copy final stuffed entropy data
+    time_gpu("D->H stuffed", [&]() {
+        CHECK(cudaMallocHost(&h_stuffed_pinned, total_stuffed_bytes));
+        CHECK(cudaMemcpy(h_stuffed_pinned, d_stuffed, total_stuffed_bytes, cudaMemcpyDeviceToHost));
     });
 
-    printf("Total entropy coded size: %zu bytes\n", h_stuffed.size());
+    printf("Total entropy coded size: %d bytes\n", total_stuffed_bytes);
 
     // Clean up per-MCU buffers
     cudaFree(d_mcu_outputs);
     cudaFree(d_mcu_sizes);
-    cudaFree(d_mcu_byte_offsets);
+    cudaFree(d_bit_offsets);
+    cudaFree(d_bitstream);
+    cudaFree(d_stuffed);
 
     // ------------------------------------------------------------------
     // 9. Write JPEG file
     // ------------------------------------------------------------------
     time_cpu("File write", [&]() {
         if (!write_jpeg_file(output_path, orig_width, orig_height,
-                             h_stuffed.data(), h_stuffed.size(),
+                             h_stuffed_pinned, total_stuffed_bytes,
                              luma_quant_zz, chroma_quant_zz,
                              sampling_mode)) {
             fprintf(stderr, "Failed to write JPEG\n");
@@ -444,8 +424,7 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------
     // Cleanup
     // ------------------------------------------------------------------
-    cudaFreeHost(h_mcu_sizes_pinned);
-    cudaFreeHost(h_compacted_pinned);
+    cudaFreeHost(h_stuffed_pinned);
     cudaHostUnregister(bmp.bgr_data.data());
     cudaFree(d_bgr); cudaFree(d_y); cudaFree(d_cb); cudaFree(d_cr);
     cudaFree(d_cb_ds); cudaFree(d_cr_ds);

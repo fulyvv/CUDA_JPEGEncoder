@@ -266,3 +266,115 @@ __global__ void compact_mcu_kernel(
         dst[i] = src[i];
     }
 }
+
+// ------------------------------------------------------------------
+// GPU bit-level compaction kernel
+// Each thread handles one MCU. Source bytes are written into the global
+// bitstream via atomicOr on 32-bit words. Since d_mcu_outputs is zero-
+// initialized and only valid bits are set, ORing overlapping writes is safe.
+// ------------------------------------------------------------------
+__device__ inline void atomic_or_byte(uint8_t* buf, int byte_idx, uint8_t val) {
+    unsigned int* word_ptr = (unsigned int*)(buf + (byte_idx & ~3));
+    int byte_in_word = byte_idx & 3;
+    unsigned int mask = ((unsigned int)val) << (byte_in_word * 8);
+    atomicOr(word_ptr, mask);
+}
+
+__global__ void gpu_bit_compaction_kernel(
+    const uint8_t* mcu_outputs,
+    const int* mcu_sizes,
+    const int* bit_offsets,
+    int num_mcus,
+    uint8_t* out_bitstream
+) {
+    int mcu_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+
+    for (; mcu_idx < num_mcus; mcu_idx += stride) {
+        const uint8_t* src = mcu_outputs + mcu_idx * MAX_MCU_OUTPUT_BYTES;
+        int total_bits = mcu_sizes[mcu_idx];
+        int global_bit_start = bit_offsets[mcu_idx];
+        int num_src_bytes = (total_bits + 7) / 8;
+
+        for (int s = 0; s < num_src_bytes; s++) {
+            int valid_bits = min(8, total_bits - s * 8);
+            if (valid_bits <= 0) break;
+
+            uint8_t src_val = src[s];
+            int gbit_start = global_bit_start + s * 8;
+
+            int dst_byte0 = gbit_start / 8;
+            int dst_bit0 = 7 - (gbit_start % 8);  // MSB-first position in target byte
+
+            // Extract valid bits from top of source byte
+            uint8_t valid_val = src_val >> (8 - valid_bits);
+
+            if (dst_bit0 >= valid_bits - 1) {
+                // All bits fit in one target byte
+                int shift = dst_bit0 - (valid_bits - 1);
+                uint8_t byte_val = valid_val << shift;
+                atomic_or_byte(out_bitstream, dst_byte0, byte_val);
+            } else {
+                // Spans two target bytes
+                int bits_in_first = dst_bit0 + 1;
+                int bits_in_second = valid_bits - bits_in_first;
+
+                // First target byte: top bits_in_first bits
+                uint8_t first_val = valid_val >> bits_in_second;
+                int shift0 = dst_bit0 - (bits_in_first - 1);
+                uint8_t byte_val0 = first_val << shift0;
+                atomic_or_byte(out_bitstream, dst_byte0, byte_val0);
+
+                // Second target byte: bottom bits_in_second bits
+                uint8_t second_val = valid_val & ((1u << bits_in_second) - 1);
+                int shift1 = 7 - (bits_in_second - 1);
+                uint8_t byte_val1 = second_val << shift1;
+                atomic_or_byte(out_bitstream, dst_byte0 + 1, byte_val1);
+            }
+        }
+    }
+}
+
+// Fill remaining bits of the last byte with 1s if total_bits is not byte-aligned.
+__global__ void align_last_byte_kernel(
+    uint8_t* bitstream,
+    int total_bits
+) {
+    if (threadIdx.x != 0) return;
+    if (total_bits % 8 == 0) return;
+
+    int last_byte = total_bits / 8;
+    int remaining = 8 - (total_bits % 8);
+    bitstream[last_byte] |= (0xFF >> (8 - remaining));
+}
+
+// Mark bytes that need 0xFF stuffing.
+__global__ void compute_stuffing_map_kernel(
+    const uint8_t* bitstream,
+    int num_bytes,
+    int* needs_stuff
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_bytes) return;
+    needs_stuff[idx] = (bitstream[idx] == 0xFF) ? 1 : 0;
+}
+
+// Write stuffed bytes: copy each byte and insert 0x00 after 0xFF.
+// stuffed_offsets is exclusive prefix sum of needs_stuff (number of stuffs before idx).
+// Output position for byte idx is: idx + stuffed_offsets[idx]
+__global__ void gpu_stuffing_kernel(
+    const uint8_t* bitstream,
+    const int* needs_stuff,
+    const int* stuffed_offsets,
+    int num_bytes,
+    uint8_t* out_stuffed
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_bytes) return;
+
+    int dst_idx = idx + stuffed_offsets[idx];
+    out_stuffed[dst_idx] = bitstream[idx];
+    if (needs_stuff[idx]) {
+        out_stuffed[dst_idx + 1] = 0x00;
+    }
+}
